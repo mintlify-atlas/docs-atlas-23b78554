@@ -1,81 +1,197 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
-icon: 'rocket'
+title: "Quickstart: run your first Kontext agent"
+description: "Install Kontext into a local kind cluster, apply your first Agent manifest, and read a real result from kubectl in under 5 minutes."
 ---
 
-## Get started in three steps
+This page walks you through installing Kontext into a local kind cluster, applying the `research-tariffs` example agent, and reading the result from `kubectl`. By the end you will have a working `kontext.dev/v1` `Agent` custom resource running inside Kubernetes and returning a real answer from Claude.
 
-Get your documentation site running locally and make your first customization.
+<Steps>
 
-### Step 1: Set up your local environment
+<Step title="Check prerequisites">
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+You need the following tools installed and available on your `PATH`:
 
-### Step 2: Deploy your changes
+- **Docker** — to build the `kontext:dev` image
+- **kind** — to create a local Kubernetes cluster
+- **kubectl** — to interact with the cluster
+- **Python 3.11+** — to install the `kontext` package locally
+- **An Anthropic API key** — to run the real AI runner (see the note below if you don't have one)
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+Verify each tool:
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+```bash
+docker version
+kind version
+kubectl version --client
+python3 --version
+```
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+</Step>
 
-### Step 3: Go live
+<Step title="Clone the repo and install the package">
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+Clone the repository and install the `kontext` Python package in editable mode. This makes the `kontext`, `kontext-controller`, `kontext-runner`, and `kontext-fake-runner` commands available on your PATH.
+
+```bash
+git clone https://github.com/MFS-code/Kontext.git
+cd Kontext
+pip install -e .
+```
+
+</Step>
+
+<Step title="Export your Anthropic API key">
+
+The install script reads `ANTHROPIC_API_KEY` from your environment and creates a Kubernetes `Secret` named `kontext-anthropic` so the runner Pod can authenticate with Anthropic.
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+<Note>
+If you don't have an Anthropic API key, skip this step. The install script will warn you that the Secret was not created, but the cluster and controller will still install correctly. You can still run the replay fallback demo with `kubectl apply -f deploy/examples/replay-agent.yaml`, which uses the fake runner instead of Anthropic.
+</Note>
+
+</Step>
+
+<Step title="Run the install script">
+
+`scripts/install-kind.sh` handles every installation step in one command:
+
+1. Builds the `kontext:dev` Docker image
+2. Creates a kind cluster named `kontext` (or reuses an existing one)
+3. Loads the image into the kind cluster
+4. Applies the Agent CRD and the controller deployment
+5. Waits for the controller rollout to complete
+6. Creates `Secret/kontext-anthropic` from `ANTHROPIC_API_KEY` if it is set
+
+```bash
+./scripts/install-kind.sh
+```
+
+When the script finishes you will see the CRD and controller listed:
+
+```
+==> ready
+NAME                       CREATED AT
+agents.kontext.dev         ...
+NAME                 READY   UP-TO-DATE   AVAILABLE
+kontext-controller   1/1     1            1
+```
+
+</Step>
+
+<Step title="Apply the example agent">
+
+The `research-tariffs` example is a fully configured `Agent` that asks Claude to find and summarize the five most-cited articles on US tariffs this month.
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-tariffs
+spec:
+  goal: "Find the 5 most-cited articles on US tariffs this month and summarize the consensus."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+```
+
+Apply it to your cluster:
+
+```bash
+kubectl apply -f deploy/examples/research-agent.yaml
+```
+
+</Step>
+
+<Step title="Watch phase transitions">
+
+The controller reconciles `Agent` status every 2 seconds. Watch the phase move from `Pending` to `Running` to `Succeeded`:
+
+```bash
+kubectl get agents -w
+```
+
+You will see output like:
+
+```
+NAME               PHASE     POD                      AGE
+research-tariffs   Pending   agent-research-tariffs   2s
+research-tariffs   Running   agent-research-tariffs   4s
+research-tariffs   Succeeded agent-research-tariffs   38s
+```
+
+</Step>
+
+<Step title="Stream the agent's reasoning">
+
+While the agent is `Running`, stream its thoughts in real time from pod stdout:
+
+```bash
+kubectl logs -f agent-research-tariffs
+```
+
+The runner prints each step as it goes:
+
+```
+> Agent research-tariffs accepted goal: Find the 5 most-cited articles on US tariffs...
+> Loading Anthropic model: claude-sonnet-4-20250514
+> Available tools: web_fetch, python
+> Wallclock budget: 300s
+> Sending prompt to the model.
+> Model call completed in 12.4s.
+> Synthesizing final answer for Agent status.
+RESULT: The five most-cited articles on US tariffs this month focus on...
+```
+
+</Step>
+
+<Step title="Read the result">
+
+Once the agent reaches `Succeeded`, read the final answer directly from the `Agent` resource status:
+
+```bash
+kubectl get agent research-tariffs -o jsonpath='{.status.result}'
+```
+
+The full text answer from Claude appears on stdout. You can also inspect token usage and other fields:
+
+```bash
+kubectl get agent research-tariffs -o yaml
+```
+
+Look for `.status.result`, `.status.tokensUsed`, and `.status.dollarsUsed`.
+
+</Step>
+
+</Steps>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Core concepts" icon="lightbulb" href="/concepts">
+    Learn how the Agent CRD, controller, runner, and phase lifecycle fit together.
+  </Card>
+  <Card title="Fanout guide" icon="arrows-split-up-and-left" href="/guides/fanout">
+    Launch 10 parallel agents from a single manifest using replicas and topics.
+  </Card>
+  <Card title="TUI guide" icon="terminal" href="/guides/tui">
+    Use the interactive terminal UI to configure and launch agents without writing YAML.
+  </Card>
+  <Card title="Budgets and limits" icon="gauge" href="/guides/budgets-and-limits">
+    Set token, wall-clock, and dollar budgets to control agent spending.
+  </Card>
 </CardGroup>
 
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>
+<Tip>
+Run `kontext demo` to open the interactive TUI. It generates real `kontext.dev/v1` Agent YAML, applies it through `kubectl apply`, and watches agent status and pod logs through Kubernetes — no YAML editing required.
+</Tip>

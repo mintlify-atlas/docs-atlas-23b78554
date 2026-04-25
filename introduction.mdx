@@ -1,0 +1,68 @@
+---
+title: "What is Kontext? Kubernetes-native AI agents"
+description: "Kontext is a Kubernetes-native AI agent runtime that reconciles Agent CRDs into real Pods — no custom scheduler, no bespoke orchestration layer."
+---
+
+Kontext is a Kubernetes-native runtime for AI agents. The central thesis is simple: agents are workloads. Every challenge that agent frameworks solve — scheduling, isolation, secrets management, retries, autoscaling, observability — Kubernetes already solves for long-running, bursty, multi-tenant processes. Kontext applies that insight directly: an `Agent` is a real custom resource, reconciled by a real controller into a real Pod, observable through standard `kubectl` tooling.
+
+## The problem
+
+Most agent frameworks reinvent Kubernetes primitives from scratch. They build their own schedulers to decide when to run an agent, their own isolation layers to keep agents from interfering with each other, their own secrets stores to pass API keys securely, and their own observability pipes to surface what an agent is doing. The result is thousands of lines of bespoke infrastructure code solving problems that Kubernetes spent a decade getting right.
+
+The underlying workload pattern — long-running, bursty, expensive to restart, failure-prone — is exactly the pattern Kubernetes was designed for. The gap is that nobody built the bridge.
+
+## The solution
+
+Kontext bridges that gap with two small components:
+
+**The Agent CRD** (`kontext.dev/v1`) declares an agent as a Kubernetes custom resource. You specify a `goal`, a `model`, `tools`, and a `budget`. Everything else — scheduling, isolation, secret injection, deletion — is handled by Kubernetes.
+
+**The kopf controller** watches `Agent` resources and reconciles them into Pods. When you create an `Agent`, the controller creates a Pod running `kontext-runner` (or `kontext-fake-runner` for testing), injects the Anthropic API key from a Kubernetes `Secret`, and begins polling pod status. As the Pod runs, the controller updates `.status.phase` from `Pending` through `Running` to `Succeeded` or `Failed`. When the Pod exits, the controller reads the termination message — a JSON payload written by the runner to `/dev/termination-log` — and propagates the result into `.status.result`.
+
+## Architecture overview
+
+```
+kubectl apply -f agent.yaml
+        │
+        ▼
+  Agent CRD (kontext.dev/v1)
+        │
+        ▼
+  kopf controller (kontext-controller)
+        │  watches Agent resources
+        │  creates/deletes Pods via owner references
+        │  reconciles status every 2 seconds
+        ▼
+  Pod (agent-<name>)
+        │  runs kontext-runner or kontext-fake-runner
+        │  streams reasoning to stdout  →  kubectl logs -f
+        │  writes result to /dev/termination-log
+        ▼
+  Agent.status
+        phase / podName / result / tokensUsed / dollarsUsed
+```
+
+The runner streams every step of its reasoning to pod stdout, so `kubectl logs -f agent-<name>` shows the agent thinking in real time. When it finishes, the controller picks up the termination message and the answer appears in `.status.result`.
+
+## Fanout mode
+
+A single `Agent` manifest with `spec.replicas` and `spec.topics` launches that many Pods in parallel, each rendered against a different topic from the list. The controller creates one Pod per topic. `kubectl get agents -w` shows all of them moving through phases simultaneously. This is the same fanout pattern Kubernetes uses for Jobs — no custom orchestration required.
+
+## What you can do with standard kubectl
+
+Because agents are real Kubernetes objects, the full `kubectl` surface area applies:
+
+- `kubectl apply -f agent.yaml` — create an agent
+- `kubectl get agents -w` — watch phase transitions
+- `kubectl logs -f agent-<name>` — stream reasoning in real time
+- `kubectl get agent <name> -o jsonpath='{.status.result}'` — read the final answer
+- `kubectl delete agent <name>` — terminate an agent mid-run (the Pod is deleted via owner reference)
+
+<CardGroup cols={2}>
+  <Card title="Get started" icon="rocket" href="/quickstart">
+    Install Kontext into a kind cluster and run your first agent in under 5 minutes.
+  </Card>
+  <Card title="Core concepts" icon="lightbulb" href="/concepts">
+    Understand agents, controllers, runners, the phase lifecycle, and fanout in depth.
+  </Card>
+</CardGroup>

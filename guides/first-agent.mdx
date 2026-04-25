@@ -1,0 +1,127 @@
+---
+title: "Launch your first Kontext agent"
+description: "Apply a Kontext Agent manifest, watch its phase move through Pending to Succeeded, stream its logs, and read the final result — all through kubectl."
+---
+
+This guide shows you how to create a Kontext `Agent` resource, watch the controller reconcile it into a running Pod, stream the agent's thoughts with `kubectl logs`, and retrieve the final answer from `.status.result`. You will use the `research-tariffs` example that ships with the repository.
+
+## The Agent manifest
+
+The `Agent` custom resource lives at `deploy/examples/research-agent.yaml`:
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-tariffs
+spec:
+  goal: "Find the 5 most-cited articles on US tariffs this month and summarize the consensus."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+```
+
+Each `spec` field controls the agent's runtime behavior:
+
+| Field | Description |
+|---|---|
+| `goal` | The task passed to the language model as the user message |
+| `provider` | Must be `anthropic` for live runs; use `fake` or `replay` for offline demos |
+| `model` | Model identifier — `claude-sonnet-4` maps to `claude-sonnet-4-20250514` at runtime |
+| `tools` | List of tool names made available to the runner |
+| `budget.tokens` | Maximum tokens the Anthropic API call may consume (minimum 1) |
+| `budget.wallclock` | Hard time limit as a duration string: `5m`, `30s`, `1h` |
+| `budget.dollars` | Dollar cap tracked in `.status.dollarsUsed` |
+| `secretRef.name` | Name of the Kubernetes Secret containing `ANTHROPIC_API_KEY` |
+
+## Run the agent
+
+<Steps>
+  <Step title="Apply the manifest">
+    ```bash
+    kubectl apply -f deploy/examples/research-agent.yaml
+    ```
+
+    The Kontext controller picks up the new `Agent` within two seconds and creates a Pod named `agent-research-tariffs` in the `default` namespace.
+  </Step>
+
+  <Step title="Watch phase transitions">
+    ```bash
+    kubectl get agents -w
+    ```
+
+    The `Phase` column moves through the following states:
+
+    | Phase | Meaning |
+    |---|---|
+    | `Pending` | Controller created the Pod; it is waiting to be scheduled or to start |
+    | `Running` | Pod is running and streaming thoughts to stdout |
+    | `Succeeded` | Pod exited with code 0; `.status.result` is populated |
+    | `Failed` | Pod exited with a non-zero code; see `.status.message` for the error |
+  </Step>
+
+  <Step title="Stream the agent's logs">
+    ```bash
+    kubectl logs -f agent-research-tariffs
+    ```
+
+    While the agent runs you will see lines like:
+
+    ```
+    > Agent research-tariffs accepted goal: Find the 5 most-cited articles...
+    > Loading Anthropic model: claude-sonnet-4-20250514
+    > Available tools: web_fetch, python
+    > Wallclock budget: 300s
+    > Sending prompt to the model.
+    > Model call completed in 8.3s.
+    > Synthesizing final answer for Agent status.
+    RESULT: Based on recent coverage...
+    ```
+
+    The runner streams progress lines to stdout throughout its lifecycle so that `kubectl logs -f` gives you a live view of what the agent is doing.
+  </Step>
+
+  <Step title="Read the result">
+    Once the agent reaches `Succeeded`, retrieve its answer with a jsonpath query:
+
+    ```bash
+    kubectl get agent research-tariffs -o jsonpath='{.status.result}'
+    ```
+  </Step>
+
+  <Step title="Inspect full status">
+    For complete status including token usage, dollar spend, pod name, and message:
+
+    ```bash
+    kubectl get agent research-tariffs -o yaml
+    ```
+
+    The `status` block will look similar to:
+
+    ```yaml
+    status:
+      phase: Succeeded
+      podName: agent-research-tariffs
+      result: "Based on recent coverage..."
+      tokensUsed: 1842
+      dollarsUsed: 0
+      message: Agent pod completed.
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+To clean up, delete the Agent resource. Because the Pod is owned by the Agent via an owner reference, Kubernetes garbage-collects it automatically — no separate `kubectl delete pod` is needed.
+
+```bash
+kubectl delete agent research-tariffs
+```
+</Tip>

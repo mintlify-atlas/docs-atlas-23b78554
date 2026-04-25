@@ -1,0 +1,162 @@
+---
+title: "Agent spec — kontext.dev/v1 resource fields"
+description: "Complete field reference for the Agent custom resource spec: goal, model, provider, tools, budget, secretRef, replicas, goalTemplate, and topics."
+---
+
+The `Agent` spec defines every configurable aspect of a Kontext agent workload. When you apply an `Agent` manifest, the Kontext controller reads this spec and creates a Kubernetes Pod that runs the appropriate runner binary with each field passed as an environment variable. Only `goal` and `model` are required; all other fields have defaults or are optional.
+
+## Full structure
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: <name>    # DNS label; becomes part of the Pod name: agent-<name>
+spec:
+  goal: <string>          # required
+  model: <string>         # required
+  provider: <string>      # default: anthropic
+  tools: [<string>, ...]
+  budget:
+    tokens: <integer>
+    wallclock: <string>
+    dollars: <number>
+  secretRef:
+    name: <string>
+  replicas: <integer>
+  goalTemplate: <string>
+  topics: [<string>, ...]
+```
+
+## Pod naming
+
+The controller derives the Pod name by lowercasing the Agent name, replacing any non-alphanumeric characters (except hyphens) with hyphens, and prepending `agent-`. The name portion is capped at 56 characters.
+
+```
+agent-<name>   # e.g. Agent "research-tariffs" → Pod "agent-research-tariffs"
+```
+
+Deleting the Agent automatically deletes its Pod because the controller sets an owner reference (`controller: true`, `blockOwnerDeletion: true`) on the Pod pointing back to the Agent.
+
+## Required fields
+
+<ParamField body="goal" type="string" required>
+  The task for the agent to accomplish. Passed to the runner as the `KONTEXT_GOAL` environment variable and used verbatim as the user message sent to the model.
+</ParamField>
+
+<ParamField body="model" type="string" required>
+  The model identifier. Passed to the runner as `KONTEXT_MODEL`.
+
+  The runner resolves a short alias before calling the provider:
+
+  | Alias | Resolved model ID |
+  |-------|-------------------|
+  | `claude-sonnet-4` | `claude-sonnet-4-20250514` |
+
+  Any other value is passed through unchanged.
+</ParamField>
+
+## Optional fields
+
+<ParamField body="provider" type="string" default="anthropic">
+  The AI provider. Passed to the runner as `KONTEXT_PROVIDER`. Determines which runner binary the controller places in the Pod's command:
+
+  | Value | Runner binary | Notes |
+  |-------|---------------|-------|
+  | `anthropic` | `kontext-runner` | Live Anthropic API call |
+  | `fake` | `kontext-fake-runner` | No API call; returns canned output |
+  | `replay` | `kontext-fake-runner` | No API call; replays a fixture |
+
+  When `provider` is `fake` or `replay`, the controller does not mount the `ANTHROPIC_API_KEY` secret into the Pod.
+</ParamField>
+
+<ParamField body="tools" type="string[]">
+  Tool names to make available to the agent. Passed to the runner as a comma-separated `KONTEXT_TOOLS` environment variable.
+
+  Supported values:
+
+  - `web_fetch` — fetch content from URLs
+  - `python` — run Python code
+  - `bash` — run shell commands
+
+  Example:
+
+  ```yaml
+  tools:
+    - web_fetch
+    - python
+  ```
+</ParamField>
+
+<ParamField body="budget" type="object">
+  Resource limits for the agent run. All sub-fields are optional.
+
+  <Expandable title="budget fields">
+    <ParamField body="budget.tokens" type="integer">
+      Maximum token budget. Must be at least `1`. Passed to the runner as `KONTEXT_BUDGET_TOKENS`. The Anthropic API enforces this limit via the `max_tokens` parameter on the request.
+    </ParamField>
+
+    <ParamField body="budget.wallclock" type="string">
+      Maximum wall-clock duration before the runner aborts. Passed to the runner as `KONTEXT_BUDGET_WALLCLOCK`. Accepted formats: `30s`, `5m`, `1h`. The runner converts this string to seconds; if unset or unparseable, it defaults to `300` seconds (5 minutes). The runner uses `SIGALRM` to enforce this limit.
+    </ParamField>
+
+    <ParamField body="budget.dollars" type="number">
+      Dollar budget. Must be `0` or greater. The controller records actual spend in `.status.dollarsUsed` after the agent completes. This field is tracked but not hard-enforced at runtime; it serves as a reference limit for observability and future enforcement.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="secretRef" type="object">
+  Reference to the Kubernetes Secret that holds the provider API key.
+
+  <Expandable title="secretRef fields">
+    <ParamField body="secretRef.name" type="string" default="kontext-anthropic">
+      Name of the Secret in the same namespace as the Agent. The controller mounts the key `ANTHROPIC_API_KEY` from this Secret as an environment variable in the agent Pod. Ignored when `provider` is `fake` or `replay`.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="replicas" type="integer" default="1">
+  Number of parallel fanout agents to create. Must be at least `1`. When `replicas` is greater than `1`, the controller (via the TUI) generates one Agent manifest per replica, each named `<name>-<index>` and assigned a goal rendered from `goalTemplate` and the corresponding entry in `topics`.
+
+  <Warning>
+    When `replicas` is greater than `1`, the `topics` list must contain at least as many entries as `replicas`. Validation rejects configurations where `len(topics) < replicas`.
+  </Warning>
+</ParamField>
+
+<ParamField body="goalTemplate" type="string" default="Research and summarize the current landscape for: {{topic}}.">
+  Template string used to render per-replica goals in fanout mode. Supports two placeholders:
+
+  - `{{topic}}` — replaced with the corresponding entry from `topics`
+  - `{{index}}` — replaced with the zero-based replica index
+
+  Both `{{ topic }}` and `{{topic}}` (with or without spaces) are accepted.
+</ParamField>
+
+<ParamField body="topics" type="string[]">
+  List of topics used during fanout goal rendering. One topic is assigned to each replica in order. Example:
+
+  ```yaml
+  topics:
+    - "US tariffs"
+    - "AI regulation"
+    - "EV market"
+  ```
+
+  The controller (via the TUI) renders the goal for replica `i` as `render_goal_template(goalTemplate, topics[i], i)`.
+</ParamField>
+
+## Environment variables summary
+
+The controller translates spec fields into the following environment variables on the agent Pod:
+
+| Environment variable | Source field |
+|----------------------|--------------|
+| `KONTEXT_AGENT_NAME` | `metadata.name` |
+| `KONTEXT_GOAL` | `spec.goal` |
+| `KONTEXT_PROVIDER` | `spec.provider` |
+| `KONTEXT_MODEL` | `spec.model` |
+| `KONTEXT_TOOLS` | `spec.tools` (comma-separated) |
+| `KONTEXT_BUDGET_TOKENS` | `spec.budget.tokens` |
+| `KONTEXT_BUDGET_WALLCLOCK` | `spec.budget.wallclock` |
+| `ANTHROPIC_API_KEY` | from `spec.secretRef.name` Secret |

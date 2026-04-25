@@ -1,0 +1,156 @@
+---
+title: "Troubleshoot common Kontext issues"
+description: "Diagnose stuck agents, missing CRDs, Secret errors, TUI readiness failures, and budget overruns using kubectl commands and controller logs."
+---
+
+When a Kontext agent does not behave as expected, the first places to look are the agent's `.status` fields, the agent Pod's logs, and the controller's own logs. Because every agent is a real Kubernetes resource, standard `kubectl` commands surface most problems without any additional tooling.
+
+<Tip>
+  `kubectl describe agent <name>` shows controller events alongside the resource spec and status, including reconciliation errors logged by the kopf operator.
+</Tip>
+
+<Note>
+  The reconciliation timer runs every 2 seconds, so status updates lag by up to 2 seconds after an underlying Pod state change.
+</Note>
+
+<AccordionGroup>
+
+  <Accordion title="Agent stuck in Pending phase">
+    A Pending agent means the controller has not seen the Pod reach a Running or terminal state yet.
+
+    Check whether the Pod was created and what state it is in:
+
+    ```bash
+    kubectl get pod agent-<name>
+    kubectl describe pod agent-<name>
+    ```
+
+    **Common causes:**
+
+    - **Image not loaded into kind.** The Pod will show an `ImagePullBackOff` or `ErrImageNeverPull` event. Load the image into the cluster:
+
+      ```bash
+      kind load docker-image kontext:dev --name kontext
+      ```
+
+    - **Controller not running.** If no Pod is created at all, the controller may be down. Check the controller Pod:
+
+      ```bash
+      kubectl get pods -n default -l app.kubernetes.io/name=kontext-controller
+      ```
+
+    - **Scheduling failure.** `kubectl describe pod agent-<name>` shows `Unschedulable` events when the cluster has insufficient CPU or memory. The agent container requests `50m` CPU and `64Mi` memory.
+  </Accordion>
+
+  <Accordion title="Agent fails immediately with exit code 1">
+    An exit code of 1 means the runner process encountered an unhandled error before completing the goal.
+
+    Read the pod logs for `ERROR` lines:
+
+    ```bash
+    kubectl logs agent-<name>
+    ```
+
+    Read the status message for the error surfaced by the controller:
+
+    ```bash
+    kubectl get agent <name> -o jsonpath='{.status.message}'
+    ```
+
+    **Common causes:**
+
+    - **Missing or invalid `ANTHROPIC_API_KEY`.** The runner will log an authentication error from the Anthropic client. Verify the Secret exists and contains a valid key:
+
+      ```bash
+      kubectl get secret kontext-anthropic
+      ```
+
+    - **Unsupported provider value.** The runner only accepts `"anthropic"` as a real provider. Any other value raises `ValueError: unsupported provider: <value>`. Use `"fake"` or `"replay"` for provider-free runs.
+  </Accordion>
+
+  <Accordion title='kubectl get agents returns "No resources found"'>
+    The `Agent` CRD is not installed in the cluster.
+
+    Install it:
+
+    ```bash
+    kubectl apply -f deploy/crds/agents.kontext.dev.yaml
+    ```
+
+    Verify the CRD is registered:
+
+    ```bash
+    kubectl get crd agents.kontext.dev
+    ```
+  </Accordion>
+
+  <Accordion title='TUI shows "kubectl missing" or "cluster missing" in readiness strip'>
+    The TUI checks for `kubectl` and a reachable cluster on startup.
+
+    - **`kubectl missing`** — `kubectl` is not found in your `PATH`. Install `kubectl` and ensure it is executable.
+
+    - **`cluster missing`** — no active context or the cluster is unreachable. Check your current context:
+
+      ```bash
+      kubectl config current-context
+      ```
+
+      Verify the cluster API server responds:
+
+      ```bash
+      kubectl get --raw=/readyz
+      ```
+  </Accordion>
+
+  <Accordion title='TUI shows "crd missing"'>
+    The `agents.kontext.dev` CRD is not installed in the current cluster. Install it:
+
+    ```bash
+    kubectl apply -f deploy/crds/agents.kontext.dev.yaml
+    ```
+  </Accordion>
+
+  <Accordion title='TUI shows "secret missing"'>
+    The expected Secret (`kontext-anthropic` by default) does not exist in the cluster.
+
+    Create it from the TUI by entering your API key in the **api-key** field and pressing `s`, or create it with kubectl:
+
+    ```bash
+    kubectl create secret generic kontext-anthropic \
+      --from-literal=ANTHROPIC_API_KEY=sk-ant-...
+    ```
+
+    See [Manage secrets](/operations/secrets) for full instructions.
+  </Accordion>
+
+  <Accordion title='Agent logs show "wallclock budget exceeded"'>
+    The agent hit its wallclock time limit before the model call completed. The runner raises `WallclockTimeout` after the configured number of seconds and exits with code 1.
+
+    Increase the wallclock budget in the Agent spec:
+
+    ```yaml
+    spec:
+      budget:
+        wallclock: "10m"
+    ```
+
+    The value accepts a number followed by `s` (seconds), `m` (minutes), or `h` (hours). The default is `300s` (5 minutes) when no budget is specified.
+  </Accordion>
+
+  <Accordion title='Fanout validation error: "fanout needs at least one topic per replica"'>
+    When using `spec.replicas` with `spec.topics`, the topics list must contain at least as many entries as there are replicas. Each replica is assigned its own topic from the list.
+
+    Either add more topics to the `topics` list in the TUI or the Agent manifest, or reduce `spec.replicas` to match the number of topics available.
+  </Accordion>
+
+  <Accordion title="Pod name conflicts (409 error)">
+    The controller handles HTTP 409 Conflict responses from the Kubernetes API gracefully — a 409 on Pod creation is ignored and the controller continues to reconcile status. Re-applying an Agent manifest is safe.
+
+    If a Pod is stuck in a terminal state and you want to force a fresh run, delete the Pod manually. The controller will create a new one on the next reconciliation:
+
+    ```bash
+    kubectl delete pod agent-<name>
+    ```
+  </Accordion>
+
+</AccordionGroup>

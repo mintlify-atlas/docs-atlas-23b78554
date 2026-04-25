@@ -1,0 +1,124 @@
+---
+title: "Agent status fields and phase lifecycle"
+description: "Reference for Agent.status fields updated by the Kontext controller: phase, podName, result, message, tokensUsed, and dollarsUsed."
+---
+
+The Kontext controller continuously reconciles each Agent's `.status` subresource from the state of the underlying Pod. A timer fires every two seconds and updates every status field in a single patch. This means `.status` is eventually consistent with Pod state — expect up to a two-second lag between a Pod transition and the corresponding Agent phase change.
+
+## Full structure
+
+```yaml
+status:
+  phase: Pending | Running | Succeeded | Failed
+  podName: agent-<name>
+  result: <final answer text>
+  message: <human-readable status message>
+  tokensUsed: <integer>
+  dollarsUsed: <number>
+```
+
+## Phase lifecycle
+
+The `phase` field moves through the following states:
+
+| Phase | Description | Trigger |
+|-------|-------------|---------|
+| `Pending` | Agent Pod not yet running | Created, waiting to schedule, or Pod not found |
+| `Running` | Pod is running, streaming thoughts | Pod phase == `Running` |
+| `Succeeded` | Agent completed successfully | Pod container terminated with exit code `0` |
+| `Failed` | Agent failed | Pod container terminated with non-zero exit code |
+
+```mermaid
+flowchart LR
+    A([Created]) --> P[Pending]
+    P --> R[Running]
+    R --> S[Succeeded]
+    R --> F[Failed]
+    P --> F
+```
+
+<Note>
+  The controller also sets `phase: Pending` if the Pod cannot be found (HTTP 404), which can happen briefly after creation while the API server processes the Pod request.
+</Note>
+
+## Status fields
+
+<ResponseField name="phase" type="string">
+  Current lifecycle phase of the agent. One of `Pending`, `Running`, `Succeeded`, or `Failed`. Reconciled every two seconds from Pod status. Initialized to `Pending` when the Pod is first requested.
+</ResponseField>
+
+<ResponseField name="podName" type="string">
+  Name of the agent's Pod. Pattern: `agent-<agent-name>`. Set immediately when the Pod is created and preserved across reconciliation cycles.
+
+  Example: an Agent named `research-tariffs` gets Pod name `agent-research-tariffs`.
+</ResponseField>
+
+<ResponseField name="result" type="string">
+  Final answer text produced by the agent. Only set when `phase` is `Succeeded`. Parsed from the Pod's termination message JSON (the `result` key). If the termination message is not valid JSON, the raw message string is used.
+</ResponseField>
+
+<ResponseField name="message" type="string">
+  Human-readable description of the current status. Updated at every reconciliation step. Typical values:
+
+  - `"Agent pod requested."` — set at creation
+  - `"Waiting for agent pod."` — Pod not yet found
+  - `"Agent pod is waiting to start."` — Pod exists but not Running
+  - `"Agent pod is streaming thoughts."` — Pod is Running
+  - `"Agent pod completed."` — Pod exited with code 0
+  - `"Agent pod exited with code <N>."` — Pod exited with non-zero code; may include an error detail appended from the termination message
+</ResponseField>
+
+<ResponseField name="tokensUsed" type="integer">
+  Total tokens consumed by the agent run (input tokens + output tokens). Parsed from the Pod termination message JSON. Initialized to `0` at creation and updated when the Pod terminates.
+</ResponseField>
+
+<ResponseField name="dollarsUsed" type="number">
+  Estimated cost of the agent run in US dollars. Parsed from the Pod termination message JSON. Initialized to `0` at creation and updated when the Pod terminates.
+</ResponseField>
+
+## Termination message format
+
+When the runner finishes — successfully or not — it writes a JSON payload to `/dev/termination-log` inside the container. Kubernetes surfaces this as `containerStatuses[0].state.terminated.message`, which the controller reads during each reconciliation.
+
+```json
+{
+  "result": "<final answer text>",
+  "tokensUsed": 1234,
+  "dollarsUsed": 0.05,
+  "error": "<optional error message>"
+}
+```
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `result` | string | The agent's final answer |
+| `tokensUsed` | integer | Total tokens (input + output) |
+| `dollarsUsed` | number | Estimated cost in dollars |
+| `error` | string | Error detail; only present on failure |
+
+<Warning>
+  If the runner is killed before it can write the termination message (e.g. OOM, SIGKILL), the controller reads an empty or absent message and defaults `tokensUsed` and `dollarsUsed` to `0`. The `phase` will be `Failed` if the exit code is non-zero.
+</Warning>
+
+## Reading status with kubectl
+
+```bash
+# Check the current phase
+kubectl get agent <name> -o jsonpath='{.status.phase}'
+
+# Retrieve the final result
+kubectl get agent <name> -o jsonpath='{.status.result}'
+
+# Check token consumption
+kubectl get agent <name> -o jsonpath='{.status.tokensUsed}'
+
+# Watch phase changes in real time
+kubectl get agents -w
+
+# Full status block as YAML
+kubectl get agent <name> -o yaml | grep -A 20 '^status:'
+```
+
+<Tip>
+  `kubectl get agents` shows the `Phase` and `Pod` columns from the CRD's `additionalPrinterColumns`, so you get a live phase summary without extra flags.
+</Tip>

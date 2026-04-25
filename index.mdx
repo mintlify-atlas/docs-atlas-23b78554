@@ -1,133 +1,72 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
-icon: 'star'
+title: "Kontext: Kubernetes-native AI agent runtime"
+description: "Run AI agents as real Kubernetes workloads. Deploy with kubectl apply, scale with kubectl scale, and stream reasoning with kubectl logs."
 ---
 
-## Setting up
+Kontext is a Kubernetes-native runtime for AI agents. Instead of building custom scheduling, isolation, and observability for agents, Kontext gives each agent a real `Agent` custom resource, a controller-managed Pod, and live log streaming — the same primitives Kubernetes uses for every other workload.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Kontext into a kind cluster and run your first agent in under 5 minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Core concepts" icon="lightbulb" href="/concepts">
+    Understand how agents, controllers, and Pods work together in Kontext.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Agent spec reference" icon="file-code" href="/reference/agent-spec">
+    Full reference for every field in the Agent custom resource.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="TUI guide" icon="terminal" href="/guides/tui">
+    Use the interactive terminal UI to configure, launch, and monitor agents.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## How it works
 
-Everything you need to create world-class documentation.
+Agents in Kontext are declared as `kontext.dev/v1` `Agent` resources and reconciled by the Kontext controller into real Kubernetes Pods. The agent's reasoning streams to pod stdout — visible via `kubectl logs -f` — and the final answer is written to `.status.result`.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+<Steps>
+  <Step title="Declare an agent">
+    Write an `Agent` manifest with a goal, model, and budget — or use the TUI to generate one interactively.
+  </Step>
+  <Step title="Apply to your cluster">
+    Run `kubectl apply -f agent.yaml`. The Kontext controller creates a Pod and begins reconciling status.
+  </Step>
+  <Step title="Watch it think">
+    Stream the agent's reasoning in real time with `kubectl logs -f agent-<name>`.
+  </Step>
+  <Step title="Read the result">
+    When the agent finishes, `kubectl get agent <name> -o jsonpath='{.status.result}'` returns the answer.
+  </Step>
+</Steps>
 
-## Make your content agent ready
+## Key features
 
-Make your docs work for humans and AI agents alike.
+<CardGroup cols={2}>
+  <Card title="Real Kubernetes primitives" icon="dharmachakra">
+    Agents are CRDs, not local processes. `kubectl apply`, `kubectl delete`, and `kubectl scale` all work as expected.
+  </Card>
+  <Card title="Live log streaming" icon="stream">
+    Watch agent reasoning stream in real time through standard `kubectl logs -f` — no custom tooling required.
+  </Card>
+  <Card title="Fanout mode" icon="arrows-split-up-and-left">
+    Launch up to 10 parallel agents from a single manifest. Each gets its own Pod and goal rendered from a template.
+  </Card>
+  <Card title="Budget enforcement" icon="gauge">
+    Set token, wall-clock, and dollar limits per agent. The controller enforces them and reports usage in `.status`.
+  </Card>
+  <Card title="Terminal UI" icon="display">
+    `kontext demo` opens a Textual TUI to configure, launch, and monitor agents without writing YAML by hand.
+  </Card>
+  <Card title="Replay fallback" icon="circle-play">
+    Run `kontext demo --fallback` for a fully canned demo when a live cluster or API key is unavailable.
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Prompt component"
-    icon="robot"
-    href="/agent-ready/prompt"
-  >
-    Embed shareable AI prompts readers can copy or open in Cursor.
-  </Card>
-  <Card
-    title="Visibility"
-    icon="eye"
-    href="/agent-ready/visibility"
-  >
-    Show different content to humans and agents reading your docs.
-  </Card>
-  <Card
-    title="Contextual menu"
-    icon="bolt"
-    href="/agent-ready/contextual"
-  >
-    Give readers one-click access to Claude, ChatGPT, Cursor, and more.
-  </Card>
-  <Card
-    title="AI coding tools"
-    icon="wand-magic-sparkles"
-    href="/ai-tools/claude-code"
-  >
-    Set up Claude Code, Cursor, or Windsurf with Mintlify's skill.
-  </Card>
-</Columns>
+## Installation
 
-## Need inspiration?
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+./scripts/install-kind.sh
+```
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+The install script builds the `kontext:dev` image, creates a `kontext` kind cluster, installs the CRD and controller, and creates the API key Secret. See the [install guide](/guides/install) for full details.

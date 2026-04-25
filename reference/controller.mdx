@@ -1,0 +1,215 @@
+---
+title: "Kontext controller internals and behavior"
+description: "How the kopf-based Kontext operator watches Agent CRDs, creates Pods, maps Pod states to Agent phases, and patches status every two seconds."
+---
+
+The Kontext controller is a Python [kopf](https://kopf.readthedocs.io/) operator that watches `Agent` custom resources in the `kontext.dev/v1` API group and reconciles each one into a Kubernetes Pod. It owns the full lifecycle of the Pod — creation, phase mapping, status patching, and result extraction — without requiring any local state beyond what Kubernetes already stores.
+
+## API group and resource identifiers
+
+```python
+GROUP  = "kontext.dev"
+VERSION = "v1"
+PLURAL  = "agents"
+```
+
+The controller operates on resources with `apiVersion: kontext.dev/v1` and `kind: Agent`.
+
+## Startup
+
+On `@kopf.on.startup`, the controller configures its logging level to `INFO` and loads Kubernetes credentials:
+
+1. `config.load_incluster_config()` — succeeds when running inside a Pod
+2. Falls back to `config.load_kube_config()` — used when running from a workstation
+
+This dual-loading strategy means the same binary works in production (in-cluster) and during development (local kubeconfig).
+
+## On create — `@kopf.on.create`
+
+When an `Agent` resource is created, the controller:
+
+<Steps>
+  <Step title="Derive the Pod name">
+    Calls `pod_name_for(name)` to produce a safe DNS label:
+
+    ```python
+    def pod_name_for(agent_name: str) -> str:
+        safe = re.sub(r"[^a-z0-9-]+", "-", agent_name.lower()).strip("-")
+        return f"agent-{safe[:56]}"
+    ```
+
+    The result is always prefixed with `agent-` and the sanitized name is capped at 56 characters, keeping the total Pod name within Kubernetes' 63-character limit.
+  </Step>
+  <Step title="Build the Pod spec">
+    Calls `build_pod()` with the Agent name, derived Pod name, namespace, UID, and spec. See [Pod spec](#pod-spec) below.
+  </Step>
+  <Step title="Create the Pod">
+    Calls `core.create_namespaced_pod()`. A `409 Conflict` response is silently ignored — this handles the case where a Pod already exists from a previous reconcile attempt.
+  </Step>
+  <Step title="Set initial status">
+    Patches `Agent.status` via the kopf `patch` object:
+
+    | Field | Initial value |
+    |---|---|
+    | `phase` | `Pending` |
+    | `podName` | `agent-<name>` |
+    | `message` | `Agent pod requested.` |
+    | `tokensUsed` | `0` |
+    | `dollarsUsed` | `0` |
+  </Step>
+</Steps>
+
+## Reconciliation timer — `@kopf.timer`
+
+```python
+@kopf.timer(GROUP, VERSION, PLURAL, interval=2.0)
+```
+
+Every 2 seconds per Agent, the controller:
+
+<Steps>
+  <Step title="Read the Pod">
+    Fetches the Pod by name from the Agent's namespace using `core.read_namespaced_pod()`.
+    If the Pod returns a `404`, the controller sets `phase=Pending` and `message="Waiting for agent pod."` and returns early.
+  </Step>
+  <Step title="Map Pod state to Agent phase">
+    Calls `phase_from_pod(pod)` to derive the Agent phase, message, result, and usage metrics. See [Phase mapping](#phase-mapping) below.
+  </Step>
+  <Step title="Patch Agent status">
+    Updates `Agent.status` with `phase`, `podName`, `message`, `tokensUsed`, and `dollarsUsed`. If a result is present, also sets `status.result`.
+  </Step>
+</Steps>
+
+## Pod spec
+
+`build_pod()` constructs a `V1Pod` with the following properties:
+
+### Image and namespace
+
+<ParamField path="env.KONTEXT_AGENT_IMAGE" type="string" default="kontext:dev">
+  Container image used for all agent Pods. Set this environment variable on the controller Deployment to override the default.
+</ParamField>
+
+<ParamField path="env.KONTEXT_NAMESPACE" type="string" default="default">
+  Namespace where agent Pods are created. Defaults to the namespace of the Agent resource if present, otherwise falls back to this environment variable.
+</ParamField>
+
+### Container resources
+
+| Field | Value |
+|---|---|
+| `requests.cpu` | `50m` |
+| `requests.memory` | `64Mi` |
+| `limits.cpu` | `250m` |
+| `limits.memory` | `128Mi` |
+| `imagePullPolicy` | `IfNotPresent` |
+| `restartPolicy` | `Never` |
+
+### Command selection
+
+The controller inspects `spec.provider` to choose the runner command:
+
+| `spec.provider` | Command |
+|---|---|
+| `fake` or `replay` | `["kontext-fake-runner"]` |
+| anything else | `["kontext-runner"]` |
+
+### Environment variables injected into the Pod
+
+| Variable | Source |
+|---|---|
+| `KONTEXT_AGENT_NAME` | `metadata.name` |
+| `KONTEXT_GOAL` | `spec.goal` |
+| `KONTEXT_PROVIDER` | `spec.provider` |
+| `KONTEXT_MODEL` | `spec.model` |
+| `KONTEXT_TOOLS` | `spec.tools` joined with commas |
+| `KONTEXT_BUDGET_TOKENS` | `spec.budget.tokens` |
+| `KONTEXT_BUDGET_WALLCLOCK` | `spec.budget.wallclock` |
+| `ANTHROPIC_API_KEY` | Mounted from `spec.secretRef.name` (skipped for `fake`/`replay`) |
+
+The default Secret name when `spec.secretRef` is absent is `kontext-anthropic`.
+
+### Owner reference
+
+The Pod is created with an owner reference pointing back to the Agent:
+
+```python
+client.V1OwnerReference(
+    api_version="kontext.dev/v1",
+    kind="Agent",
+    name=name,
+    uid=uid,
+    controller=True,
+    block_owner_deletion=True,
+)
+```
+
+This means `kubectl delete agent <name>` cascades to the Pod automatically.
+
+### Pod labels
+
+```yaml
+labels:
+  app.kubernetes.io/name: kontext-agent
+  kontext.dev/agent: <agent-name>
+```
+
+## Phase mapping
+
+`phase_from_pod(pod)` maps the Kubernetes Pod state to an Agent phase:
+
+| Pod state | Agent phase | `status.message` |
+|---|---|---|
+| Pod not found (404) | `Pending` | `Waiting for agent pod.` |
+| `status` is `None` | `Pending` | `Agent pod status is not available yet.` |
+| Container `terminated`, exit code `0` | `Succeeded` | `Agent pod completed.` |
+| Container `terminated`, exit code `≠ 0` | `Failed` | `Agent pod exited with code N. <error>` |
+| Pod phase `Running` (not yet terminated) | `Running` | `Agent pod is streaming thoughts.` |
+| Pod phase `Failed` or `Succeeded` (without container state) | Same as pod phase | `Pod phase is <phase>.` |
+| Pod phase `Pending` or `Unknown` | `Pending` | `Agent pod is waiting to start.` |
+
+## Termination message parsing
+
+When a container exits, the controller reads `containerStatus.state.terminated.message` and calls `parse_termination_message()`:
+
+```python
+def parse_termination_message(message: str | None) -> dict[str, Any]:
+    if not message:
+        return {}
+    try:
+        payload = json.loads(message)
+    except json.JSONDecodeError:
+        return {"result": message}
+    return payload if isinstance(payload, dict) else {"result": message}
+```
+
+- If the message is valid JSON and a dict, its keys (`result`, `tokensUsed`, `dollarsUsed`, `error`) are used directly.
+- If the message is not valid JSON, the raw string is stored as `result`.
+
+The `kontext-runner` writes a structured JSON payload. The `kontext-fake-runner` writes a plain string, which is treated as a raw result.
+
+## Status fields patched by the controller
+
+<ResponseField name="phase" type="string" required>
+  Current phase of the Agent. One of `Pending`, `Running`, `Succeeded`, or `Failed`.
+</ResponseField>
+
+<ResponseField name="podName" type="string" required>
+  Name of the Pod created for this Agent (e.g. `agent-research-tariffs`).
+</ResponseField>
+
+<ResponseField name="message" type="string" required>
+  Human-readable description of the current phase.
+</ResponseField>
+
+<ResponseField name="tokensUsed" type="number">
+  Total tokens consumed by the model call, parsed from the termination message.
+</ResponseField>
+
+<ResponseField name="dollarsUsed" type="number">
+  Estimated cost in dollars, parsed from the termination message.
+</ResponseField>
+
+<ResponseField name="result" type="string">
+  The agent's final answer, set when the Pod exits successfully. Readable via `kubectl get agent <name> -o jsonpath='{.status.result}'`.
+</ResponseField>

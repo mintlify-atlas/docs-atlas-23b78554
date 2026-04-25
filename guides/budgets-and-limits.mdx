@@ -1,0 +1,103 @@
+---
+title: "Set agent budgets and resource limits"
+description: "Configure Kontext token, wallclock, and dollar budgets on Agent resources, understand how each limit is enforced, and monitor usage in agent status fields."
+---
+
+Kontext agents run inside Kubernetes Pods and can consume significant compute time and API spend if left unconstrained. The `Agent` spec provides three budget dimensions to bound cost and duration, plus Kubernetes Pod resource requests and limits that cap CPU and memory usage per agent.
+
+## Budget dimensions
+
+### Token budget
+
+The `budget.tokens` field (integer, minimum 1) sets the maximum number of tokens the Anthropic API call may consume. It is passed to the runner as the `KONTEXT_BUDGET_TOKENS` environment variable and forwarded as `max_tokens` in the API request.
+
+Anthropic enforces this limit at the API level — the model will not produce output beyond the token ceiling.
+
+### Wallclock budget
+
+The `budget.wallclock` field (string) is a hard time limit on how long the agent Pod may run. It is passed to the runner as `KONTEXT_BUDGET_WALLCLOCK` and enforced with `signal.SIGALRM` inside the container process.
+
+Accepted formats mirror common duration notation:
+
+| Example | Meaning |
+|---|---|
+| `30s` | 30 seconds |
+| `5m` | 5 minutes |
+| `1h` | 1 hour |
+
+The parser accepts any positive integer followed by `s`, `m`, or `h`. When the wallclock budget expires, the runner raises `WallclockTimeout` and the Pod exits with a non-zero code. The controller sets the Agent's phase to `Failed` and populates `.status.message` with the timeout error.
+
+### Dollar budget
+
+The `budget.dollars` field (number, minimum 0) is a spending cap tracked in `.status.dollarsUsed`. It is currently a counter that accumulates across the agent's lifetime and is surfaced in the TUI's agents table.
+
+<Note>
+The dollar budget is tracked but not hard-enforced in the current release. Token and wallclock budgets are the enforced limits. Dollar tracking is available for monitoring; hard enforcement is planned for a future phase.
+</Note>
+
+## Setting budgets in a manifest
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-tariffs
+spec:
+  goal: "Summarize the current state of US trade policy."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 50000      # hard limit enforced by Anthropic API
+    wallclock: 2m      # hard limit enforced with SIGALRM
+    dollars: 1.00      # tracked; not yet hard-enforced
+  secretRef:
+    name: kontext-anthropic
+```
+
+## What happens when a limit is reached
+
+| Limit | Enforcement | Agent phase |
+|---|---|---|
+| `tokens` | Anthropic API truncates the response | `Succeeded` with partial result, or `Failed` if the API errors |
+| `wallclock` | `WallclockTimeout` exception raised inside the runner; Pod exits non-zero | `Failed` — `.status.message` contains the timeout error |
+| `dollars` | Counter only; no hard stop | Unaffected — spending continues |
+
+## Monitoring usage
+
+After an agent completes, usage is available in the Agent status:
+
+```bash
+kubectl get agent research-tariffs -o jsonpath='{.status.tokensUsed}'
+kubectl get agent research-tariffs -o jsonpath='{.status.dollarsUsed}'
+```
+
+Or inspect the full status block:
+
+```bash
+kubectl get agent research-tariffs -o yaml
+```
+
+```yaml
+status:
+  phase: Succeeded
+  tokensUsed: 1842
+  dollarsUsed: 0
+  result: "..."
+  message: Agent pod completed.
+```
+
+The TUI Monitor tab displays `tokensUsed / budget.tokens` in the **Tokens** column of the agents table and appends the token count below the result text in the result panel.
+
+## Pod resource limits
+
+Every agent Pod is created with fixed CPU and memory requests and limits set by the controller. These are not configurable via the `Agent` spec in the current release:
+
+| Resource | Request | Limit |
+|---|---|---|
+| CPU | `50m` | `250m` |
+| Memory | `64Mi` | `128Mi` |
+
+These bounds ensure that a large fanout of parallel agents does not saturate a small kind cluster during development and demos.

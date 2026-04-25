@@ -1,0 +1,119 @@
+---
+title: "Run parallel agents with fanout mode"
+description: "Launch multiple Kontext agents simultaneously from a single manifest or the TUI, each with its own Pod, independent phase tracking, and separate result."
+---
+
+Fanout mode lets you dispatch a fleet of Kontext agents in parallel — each researching a different topic — using a single `kubectl apply` or a single click in the TUI. Because each agent is a real Kubernetes `Agent` resource backed by its own Pod, they run independently and their phases, logs, and results are all visible through standard `kubectl` commands.
+
+## Apply the pre-built fanout manifest
+
+The repository ships a ten-agent manifest that covers ten different research topics:
+
+```bash
+kubectl apply -f deploy/examples/research-fanout.yaml
+```
+
+The first three agents in the file show the pattern:
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-fanout-0
+spec:
+  goal: "Research and summarize the current landscape for: US tariffs."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+---
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-fanout-1
+spec:
+  goal: "Research and summarize the current landscape for: AI regulation."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+---
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-fanout-2
+spec:
+  goal: "Research and summarize the current landscape for: EV market."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+```
+
+The full manifest continues through `research-fanout-9`, covering semiconductor supply chain, renewable energy storage, cybersecurity insurance, space launch market, AI data centers, battery recycling, and robotics startups.
+
+## Launch fanout from the TUI
+
+In `kontext demo`, set the **replicas** field to a number greater than 1 and edit the **fanout topics** textarea. The YAML preview on the right becomes a multi-document manifest. Press `l` to apply all generated `Agent` resources to the cluster at once.
+
+## Goal template syntax
+
+The TUI uses a `goalTemplate` with placeholder substitution to generate the per-agent `goal`. Two placeholders are supported:
+
+| Placeholder | Replaced with |
+|---|---|
+| `{{topic}}` or `{{ topic }}` | The topic string for that agent index |
+| `{{index}}` or `{{ index }}` | The zero-based integer index of the agent |
+
+The default template is:
+
+```
+Research and summarize the current landscape for: {{topic}}.
+```
+
+You can write any template that uses these placeholders. For example:
+
+```
+Write a two-paragraph executive briefing on {{topic}} for a board audience. (Agent {{index}})
+```
+
+## Watch all agents
+
+```bash
+kubectl get agents -w
+```
+
+Each agent prints its own `Phase` column. You will see rows move from `Pending` to `Running` to `Succeeded` (or `Failed`) independently as the ten Pods complete at their own pace.
+
+## How fanout resources work
+
+- Each agent in the fanout list is a distinct `Agent` object with its own `metadata.name`.
+- The controller creates one Pod per Agent. Pods are named `agent-<agent-name>`.
+- Pod logs are independent — `kubectl logs -f agent-research-fanout-3` streams only that agent.
+- Results land in `.status.result` of each individual Agent resource.
+- Deleting one Agent garbage-collects only its Pod; the rest continue running.
+
+<Note>
+The topics list must contain at least one entry per replica. Validation in the TUI and in `AgentConfig.validate()` will reject a fanout configuration where `len(topics) < replicas`.
+</Note>

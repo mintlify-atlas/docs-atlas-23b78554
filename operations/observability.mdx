@@ -1,0 +1,118 @@
+---
+title: "Observe agents with kubectl and pod logs"
+description: "Watch agent phase transitions, stream real-time pod logs, and inspect token usage with standard kubectl commands — no custom metrics stack needed."
+---
+
+Kontext exposes all agent observability through native Kubernetes primitives. Every agent run is a real Pod, so you can watch phase transitions with `kubectl get agents -w`, stream live thoughts with `kubectl logs -f`, and inspect `.status.result` after completion — all without installing any additional monitoring tooling.
+
+## Watching agent status
+
+The `Agent` CRD defines `Phase`, `Pod`, and `Age` as `additionalPrinterColumns`, so a plain `kubectl get agents` already shows the most useful fields:
+
+```bash
+kubectl get agents -w
+```
+
+To fetch the full agent resource including spec, status, and controller events:
+
+```bash
+kubectl get agent <name> -o yaml
+```
+
+To extract just the current phase or result in scripts:
+
+```bash
+kubectl get agent <name> -o jsonpath='{.status.phase}'
+kubectl get agent <name> -o jsonpath='{.status.result}'
+```
+
+## Phase lifecycle
+
+Every Kontext agent moves through a well-defined set of phases:
+
+| Phase | Meaning |
+|---|---|
+| `Pending` | The Pod has not started yet, or the controller is waiting for the Pod to appear. |
+| `Running` | The Pod is running and streaming agent thoughts to stdout. |
+| `Succeeded` | The Pod exited with code 0. The final answer is in `.status.result`. |
+| `Failed` | The Pod exited with a non-zero code. The error is in `.status.message`. |
+
+The controller reconciles agent status on a 2-second timer (`kopf.timer interval=2.0`), so phase transitions appear within 2 seconds of the underlying Pod state changing.
+
+<Note>
+  Status updates lag by up to 2 seconds because the reconciliation timer runs every 2 seconds. This is expected behavior, not a failure.
+</Note>
+
+## Streaming logs
+
+Each agent Pod streams its thoughts to stdout as it runs. Follow logs in real time with:
+
+```bash
+kubectl logs -f agent-<name>
+```
+
+To start from only the most recent lines:
+
+```bash
+kubectl logs --tail=50 agent-<name>
+```
+
+A typical log sequence from an Anthropic agent looks like this:
+
+```
+> Agent research-tariffs accepted goal: Summarise recent US tariff policy changes.
+> Loading Anthropic model: claude-sonnet-4-20250514
+> Available tools: web_fetch, python
+> Wallclock budget: 300s
+> Sending prompt to the model.
+> Model call completed in 4.2s.
+> Synthesizing final answer for Agent status.
+RESULT: US tariff policy has shifted significantly since...
+```
+
+For a `fake` or `replay` provider, the sequence matches but each step is emitted with a 1-second pause to simulate streaming.
+
+## Inspecting the Pod directly
+
+To see scheduling events, image pull status, and resource requests for the agent Pod:
+
+```bash
+kubectl describe pod agent-<name>
+```
+
+To check the container state (including termination reason and exit code) in JSON:
+
+```bash
+kubectl get pod agent-<name> -o jsonpath='{.status.containerStatuses[0].state}'
+```
+
+<Tip>
+  `kubectl describe agent <name>` also shows controller-level events, including any reconciliation errors logged by the kopf operator.
+</Tip>
+
+## Token and dollar usage
+
+After an agent completes, the controller reconciles token and cost data from the Pod's termination message into the Agent status:
+
+```bash
+kubectl get agent <name> -o jsonpath='{.status.tokensUsed}'
+kubectl get agent <name> -o jsonpath='{.status.dollarsUsed}'
+```
+
+These fields are set to `0` while the agent is `Pending` or `Running`, and are populated once the Pod terminates.
+
+## Listing all agents with custom columns
+
+The CRD registers three `additionalPrinterColumns` so that `kubectl get agents` shows useful data without `-o yaml`:
+
+| Column | Source field | Type |
+|---|---|---|
+| `Phase` | `.status.phase` | string |
+| `Pod` | `.status.podName` | string |
+| `Age` | `.metadata.creationTimestamp` | date |
+
+You can also use the short name `ag`:
+
+```bash
+kubectl get ag -w
+```

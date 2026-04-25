@@ -1,0 +1,206 @@
+---
+title: "Agent runner reference: kontext-runner internals"
+description: "Reference for kontext-runner and kontext-fake-runner: config loading, model aliases, wallclock enforcement, termination message format, and duration parsing."
+---
+
+Kontext ships two runner variants that execute inside agent Pods. `kontext-runner` calls the Anthropic Claude API and writes a structured JSON result to the termination log. `kontext-fake-runner` is a deterministic substitute that prints simulated reasoning lines and writes a plain-text result — no API key required. The controller selects the correct runner based on `spec.provider` when it builds the Pod spec.
+
+## RuntimeConfig
+
+All configuration is loaded from environment variables by `load_config()` into a frozen dataclass:
+
+```python
+@dataclass(frozen=True)
+class RuntimeConfig:
+    agent_name: str
+    goal: str
+    provider: str
+    model: str
+    tools: list[str]
+    max_tokens: int
+    wallclock_seconds: int
+    termination_message_path: str
+```
+
+<ParamField path="env.KONTEXT_AGENT_NAME" type="string" default="agent">
+  Name of the Agent resource. Included in startup log lines for traceability.
+</ParamField>
+
+<ParamField path="env.KONTEXT_GOAL" type="string" default="Think about the requested task.">
+  Goal text sent to the model as the user message.
+</ParamField>
+
+<ParamField path="env.KONTEXT_PROVIDER" type="string" default="anthropic">
+  Model provider. `kontext-runner` raises `ValueError` for any value other than `anthropic`. Use `fake` or `replay` to route to `kontext-fake-runner`.
+</ParamField>
+
+<ParamField path="env.KONTEXT_MODEL" type="string" default="claude-sonnet-4-20250514">
+  Model identifier. Resolved through `MODEL_ALIASES` before use. See [Model aliases](#model-aliases).
+</ParamField>
+
+<ParamField path="env.KONTEXT_TOOLS" type="string" default="">
+  Comma-separated tool names (e.g. `web_fetch,python`). Split into a list; empty strings are filtered out. Informational in the current implementation.
+</ParamField>
+
+<ParamField path="env.KONTEXT_BUDGET_TOKENS" type="string" default="1024">
+  Integer token budget for the model call. Parsed with `parse_positive_int()`; defaults to `1024` if unset or non-positive.
+</ParamField>
+
+<ParamField path="env.KONTEXT_BUDGET_WALLCLOCK" type="string" default="5m">
+  Wallclock time limit. Parsed with `parse_duration_seconds()`; defaults to `300` seconds if unset or invalid. Supports `s`, `m`, `h` suffixes.
+</ParamField>
+
+<ParamField path="env.KONTEXT_TERMINATION_MESSAGE" type="string" default="/dev/termination-log">
+  Path where the runner writes the JSON termination payload. Kubernetes reads this file when the container exits and exposes it in `containerStatus.state.terminated.message`.
+</ParamField>
+
+## Model aliases
+
+```python
+MODEL_ALIASES = {
+    "claude-sonnet-4": "claude-sonnet-4-20250514",
+}
+```
+
+The `normalize_model()` function looks up the model name in `MODEL_ALIASES`. If found, the resolved ID is used in the API call. Any name not in the alias table is passed through unchanged.
+
+```python
+DEFAULT_MODEL = "claude-sonnet-4-20250514"
+```
+
+## Execution flow (`kontext-runner`)
+
+<Steps>
+  <Step title="Load config">
+    Calls `load_config()`, reading all values from environment variables.
+  </Step>
+  <Step title="Print startup log lines">
+    Emits four lines to stdout before the API call:
+
+    ```text
+    > Agent <name> accepted goal: <goal>
+    > Loading Anthropic model: <model>
+    > Available tools: <tools>
+    > Wallclock budget: <seconds>s
+    > Sending prompt to the model.
+    ```
+
+    These lines appear in `kubectl logs -f agent-<name>`.
+  </Step>
+  <Step title="Call the Anthropic API">
+    Creates an `Anthropic` client and calls `messages.create()`:
+
+    ```python
+    response = client.messages.create(
+        model=config.model,
+        max_tokens=min(config.max_tokens, DEFAULT_MAX_TOKENS),
+        system=(
+            "You are running inside a Kubernetes Pod as a Kontext Agent. "
+            "Answer the user's goal directly and concisely. Mention key assumptions "
+            "when the task asks for current or externally verifiable facts."
+        ),
+        messages=[{"role": "user", "content": config.goal}],
+    )
+    ```
+
+    The call is wrapped in a `wallclock_limit()` context manager that fires `SIGALRM` after the configured number of seconds.
+  </Step>
+  <Step title="Extract text">
+    Iterates over `response.content` and concatenates all blocks where `block.type == "text"`.
+  </Step>
+  <Step title="Write termination message">
+    Writes a JSON payload to the termination log path. See [Termination message format](#termination-message-format).
+  </Step>
+  <Step title="Print result and exit">
+    Prints `RESULT: <answer>` to stdout, then returns exit code `0`.
+    On any exception, prints `ERROR: <type>: <message>` to stderr, writes an error termination message, and returns exit code `1`.
+  </Step>
+</Steps>
+
+<Warning>
+`max_tokens` is capped at `DEFAULT_MAX_TOKENS = 1024` per call: `min(config.max_tokens, DEFAULT_MAX_TOKENS)`. Even if `spec.budget.tokens` is set to a larger value in the Agent manifest, the model call requests at most 1024 output tokens in the current implementation.
+</Warning>
+
+## Termination message format
+
+Both the success and error paths write to the path specified by `KONTEXT_TERMINATION_MESSAGE` (default `/dev/termination-log`):
+
+```json
+{
+  "result": "<answer text>",
+  "tokensUsed": 1500,
+  "dollarsUsed": 0.0,
+  "error": "<present only on failure>"
+}
+```
+
+<ResponseField name="result" type="string" required>
+  The agent's final answer text. Empty string on failure.
+</ResponseField>
+
+<ResponseField name="tokensUsed" type="number" required>
+  Sum of `input_tokens` and `output_tokens` from the Anthropic response usage object.
+</ResponseField>
+
+<ResponseField name="dollarsUsed" type="number" required>
+  Estimated cost in dollars. Currently always `0.0` — cost calculation is not yet implemented.
+</ResponseField>
+
+<ResponseField name="error" type="string">
+  Error description in `<ExceptionType>: <message>` format. Present only when the runner exits with code `1`.
+</ResponseField>
+
+<Note>
+The controller reads this file via `containerStatus.state.terminated.message` and parses it with `parse_termination_message()`. If the content is not valid JSON, the raw string is stored as `status.result`.
+</Note>
+
+## Wallclock enforcement
+
+```python
+@contextmanager
+def wallclock_limit(seconds: int) -> Iterator[None]:
+    def raise_timeout(_signum: int, _frame: object) -> None:
+        raise WallclockTimeout(f"wallclock budget exceeded after {seconds}s")
+
+    previous_handler = signal.signal(signal.SIGALRM, raise_timeout)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_handler)
+```
+
+`SIGALRM` fires after the configured number of seconds. The signal handler raises `WallclockTimeout`, which is caught by the outer `except Exception` block in `main()`. The previous `SIGALRM` handler is always restored in the `finally` block.
+
+<Warning>
+`signal.SIGALRM` is only available on Unix-like systems. The runner is not intended to run on Windows.
+</Warning>
+
+## Duration parsing
+
+`parse_duration_seconds(value, default)` converts a human-readable duration string to an integer number of seconds:
+
+| Input | Result |
+|---|---|
+| `"30s"` | `30` |
+| `"5m"` | `300` |
+| `"1h"` | `3600` |
+| `""` or invalid | `default` (typically `300`) |
+
+Supported suffixes: `s` (seconds), `m` (minutes), `h` (hours). The numeric part must be a positive integer. If parsing fails or the result is non-positive, the default is returned.
+
+## Fake runner (`kontext-fake-runner`)
+
+The fake runner is a self-contained script that does not import `anthropic`. It reads the same environment variables as the real runner (`KONTEXT_AGENT_NAME`, `KONTEXT_GOAL`, `KONTEXT_MODEL`, `KONTEXT_TOOLS`, `KONTEXT_TERMINATION_MESSAGE`) and follows this fixed execution path:
+
+1. Print eight simulated reasoning lines with a 1-second delay between each
+2. Print `RESULT: Fake Phase 1 result for <name>: ...`
+3. Write the result as a plain string (not JSON) to `KONTEXT_TERMINATION_MESSAGE`
+4. Exit `0`
+
+<Note>
+Because the fake runner writes a plain string rather than a JSON object, the controller's `parse_termination_message()` falls back to treating the raw string as the `result` value. `tokensUsed` and `dollarsUsed` are recorded as `0`.
+</Note>
+
+The fake runner is selected automatically by the controller when `spec.provider` is `fake` or `replay`. It is the recommended way to exercise the full Kubernetes path during development without an API key.

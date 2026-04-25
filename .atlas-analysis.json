@@ -1,0 +1,102 @@
+{
+  "projectType": "infrastructure",
+  "projectName": "Kontext",
+  "projectDescription": "A Kubernetes-native runtime for AI agents that treats agents as first-class workloads — deploy, scale, and observe them with standard kubectl commands.",
+  "theme": "aspen",
+  "primaryColor": "#326CE5",
+  "lightColor": "#6FA8F5",
+  "darkColor": "#1A3F8F",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "concepts"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/install",
+              "guides/first-agent",
+              "guides/fanout",
+              "guides/tui",
+              "guides/replay-fallback",
+              "guides/budgets-and-limits"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/observability",
+              "operations/secrets",
+              "operations/troubleshooting"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "CRD Reference",
+            "pages": [
+              "reference/agent-spec",
+              "reference/agent-status",
+              "reference/examples"
+            ]
+          },
+          {
+            "group": "CLI & Components",
+            "pages": [
+              "reference/cli",
+              "reference/controller",
+              "reference/runtime",
+              "reference/architecture"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Agent Custom Resource Definition (CRD) — declare AI agents as Kubernetes objects with kubectl apply",
+    "kopf-based controller that reconciles Agent resources into real Pods",
+    "Live stdout streaming from agent Pods — watch reasoning with kubectl logs -f",
+    "Status propagation — phase, result, token usage written to Agent.status",
+    "Fanout mode — launch up to 10 parallel agents from a single manifest or TUI action",
+    "Budget enforcement — token, wallclock, and dollar limits per agent",
+    "Textual TUI (kontext demo) — terminal UI for configuring, launching, and monitoring agents",
+    "Replay/fallback mode for offline demos without a live cluster or API key",
+    "Anthropic Claude integration via kontext-runner running inside agent Pods",
+    "Owner-reference-based Pod cleanup on Agent deletion"
+  ],
+  "publicApiSurface": [
+    "kontext demo — open the guided terminal UI",
+    "kontext demo --fallback — run in canned replay mode",
+    "kontext-controller — start the kopf operator (watches Agent CRDs)",
+    "kontext-runner — Anthropic-backed agent runner (runs inside Pod)",
+    "kontext-fake-runner — deterministic fake runner for testing",
+    "Agent.spec.goal — the task the agent should accomplish",
+    "Agent.spec.model — model identifier (e.g. claude-sonnet-4)",
+    "Agent.spec.provider — AI provider (anthropic | fake | replay)",
+    "Agent.spec.tools — list of tool names available to the agent",
+    "Agent.spec.budget.tokens — maximum token budget",
+    "Agent.spec.budget.wallclock — maximum wall-clock duration (e.g. 5m)",
+    "Agent.spec.budget.dollars — maximum dollar budget",
+    "Agent.spec.secretRef.name — Kubernetes Secret containing the provider API key",
+    "Agent.spec.replicas — number of parallel fanout agents",
+    "Agent.spec.goalTemplate — template string for fanout goals ({{topic}}, {{index}})",
+    "Agent.spec.topics — list of topics for fanout goal rendering",
+    "Agent.status.phase — Pending | Running | Succeeded | Failed",
+    "Agent.status.result — final answer written by the agent",
+    "Agent.status.podName — name of the agent's Pod",
+    "Agent.status.tokensUsed — total tokens consumed",
+    "Agent.status.dollarsUsed — estimated cost"
+  ]
+}

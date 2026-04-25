@@ -1,0 +1,166 @@
+---
+title: "Kontext system architecture overview"
+description: "How the Kontext TUI, kopf controller, agent runner, and Kubernetes API server fit together — component boundaries, data flow, invariants, and roadmap."
+---
+
+Kontext is built on a single thesis: **agents are workloads**. Every agent is a real Kubernetes custom resource, reconciled by a real controller into a real Pod, whose logs stream through `kubectl` and whose result surfaces in `.status.result`. The architecture is deliberately thin — it delegates scheduling, isolation, secrets, and retry semantics to Kubernetes rather than re-implementing them.
+
+## Component diagram
+
+```
+User / TUI
+    │
+    ▼ kubectl apply
+Kubernetes API Server
+    │
+    ▼ watches kontext.dev/v1 Agents
+kontext-controller (kopf)
+    │
+    ▼ creates Pod
+agent-<name> (Pod)
+    │
+    ├── kontext-runner ──► Anthropic API
+    │       │
+    │       ├── stdout ──► kubectl logs -f
+    │       └── /dev/termination-log
+    │
+    └── controller reads Pod status → patches Agent.status
+```
+
+## Component boundaries
+
+Each component owns a distinct slice of responsibility. The boundaries are intentional and should not blur.
+
+<CardGroup cols={2}>
+  <Card title="kontext_operator" icon="circle-nodes">
+    Kubernetes reconciliation. Owns the Agent CRD schema, Pod creation, phase mapping, and status patches. The controller is the only component that writes to `Agent.status`.
+  </Card>
+  <Card title="kontext_runtime" icon="microchip">
+    Code that runs inside agent Pods. Owns the Anthropic API call, wallclock enforcement, stdout streaming, and termination message writing.
+  </Card>
+  <Card title="kontext_tui" icon="terminal">
+    Local terminal UI. Treats Kubernetes as the source of truth. Generates and applies YAML, watches resources, and streams pod logs — but does not own any agent state.
+  </Card>
+  <Card title="deploy/" icon="folder">
+    CRD manifests, RBAC roles, controller Deployment, and example Agent resources. All install artifacts live here.
+  </Card>
+</CardGroup>
+
+<Note>
+The TUI is the visual layer, not the execution layer. Every Agent resource the TUI creates can be applied directly with `kubectl apply -f -` and will work identically.
+</Note>
+
+## Data flow
+
+<Steps>
+  <Step title="Author an Agent">
+    The user fills in goal, model, tools, and budget in the TUI (or writes a YAML manifest directly). The TUI generates a valid `kontext.dev/v1` Agent manifest and previews it in real time.
+  </Step>
+  <Step title="Apply to Kubernetes">
+    The TUI calls `kubectl apply -f -` with the generated YAML. The Kubernetes API server validates and stores the resource.
+  </Step>
+  <Step title="Controller creates a Pod">
+    The kopf controller watches for `create` events on `kontext.dev/v1` Agents. It derives a Pod name via `pod_name_for()` (`agent-<name>`), builds a Pod spec with the correct runner command and environment variables, and calls `core.create_namespaced_pod()`.
+  </Step>
+  <Step title="Runner executes the goal">
+    The Pod starts and runs either `kontext-runner` or `kontext-fake-runner` depending on `spec.provider`. The real runner loads config from environment variables, calls the Anthropic Claude API, and streams reasoning lines to stdout.
+  </Step>
+  <Step title="Logs stream in real time">
+    `kubectl logs -f agent-<name>` shows the agent's reasoning as it is printed. The TUI mirrors this by reading the same stream via `kubectl logs -f --tail=80 <pod>`.
+  </Step>
+  <Step title="Runner writes result">
+    On completion, the runner writes a JSON termination payload to `/dev/termination-log` and exits with code `0` (success) or `1` (failure).
+  </Step>
+  <Step title="Controller reconciles status">
+    Every 2 seconds, the controller reads the Pod status. When the container has terminated, it parses the termination message and patches `Agent.status` with `phase`, `result`, `tokensUsed`, and `dollarsUsed`.
+  </Step>
+  <Step title="TUI displays the result">
+    The TUI polls `kubectl get agents -o json` every 2 seconds and renders the current phase, pod name, token count, and result in the Monitor tab.
+  </Step>
+</Steps>
+
+## Kubernetes as source of truth
+
+The CRD is the only shared state store. The TUI does not maintain a local database; the controller does not maintain in-memory state across restarts. This means:
+
+- **`kubectl apply -f deploy/examples/research-agent.yaml`** works without the TUI running.
+- **`kubectl get agents -w`** shows live phase movement whether or not the TUI is open.
+- **`kubectl delete agent <name>`** cascades to the Pod via the owner reference and stops the runner.
+- **`kubectl get agent <name> -o yaml`** shows the full status including `.status.result` after completion.
+
+## Demo-critical invariants
+
+These behaviors must be preserved before any internal refactoring:
+
+| Command | Expected behavior |
+|---|---|
+| `kubectl apply -f deploy/examples/research-agent.yaml` | Creates an `Agent` resource |
+| `kubectl get agents -w` | Shows `Pending → Running → Succeeded` phase movement |
+| `kubectl logs -f agent-<name>` | Streams agent reasoning lines in real time |
+| `kubectl get agent <name> -o jsonpath='{.status.result}'` | Prints the final answer after completion |
+
+## Local cluster quickstart
+
+```bash
+docker build -t kontext:dev .
+kind create cluster --name kontext
+kind load docker-image kontext:dev --name kontext
+kubectl apply -f deploy/crds/agents.kontext.dev.yaml
+kubectl apply -f deploy/install.yaml
+kubectl apply -f deploy/examples/research-agent.yaml
+kubectl get agents -w
+kubectl logs -f agent-research-tariffs
+kubectl get agent research-tariffs -o jsonpath='{.status.result}'
+```
+
+## Directory layout
+
+```
+Kontext/
+├── src/
+│   ├── kontext_operator/
+│   │   └── controller.py        # kopf operator — watches Agents, creates Pods
+│   ├── kontext_runtime/
+│   │   ├── runner.py            # real runner — calls Anthropic API
+│   │   └── fake_runner.py       # fake runner — no API key needed
+│   └── kontext_tui/
+│       ├── cli.py               # kontext demo entry point
+│       ├── app.py               # Textual TUI application
+│       ├── kube.py              # kubectl wrappers
+│       └── models.py            # AgentConfig / AgentStatus dataclasses
+├── deploy/
+│   ├── crds/
+│   │   └── agents.kontext.dev.yaml
+│   ├── examples/
+│   │   ├── research-agent.yaml
+│   │   ├── replay-agent.yaml
+│   │   └── research-fanout.yaml
+│   └── install.yaml             # ServiceAccount, ClusterRole, Deployment
+├── demo/
+│   └── fixtures/
+│       ├── research-logs.txt    # canned log lines for TUI fallback
+│       └── result.txt           # canned result for TUI fallback
+├── scripts/
+│   └── install-kind.sh          # one-command kind cluster setup
+├── Dockerfile
+└── pyproject.toml
+```
+
+## Roadmap
+
+The current implementation is a Phase 1 prototype focused on proving the Kubernetes path with a Python kopf controller and a real (or fake) agent runner. Future phases are planned as follows:
+
+<AccordionGroup>
+  <Accordion title="Month 1 — Go/kubebuilder rewrite">
+    Rewrite the controller in Go using kubebuilder — the standard tool for production Kubernetes operators. Adds a Helm chart, multi-provider support (Anthropic, OpenAI, Bedrock, Ollama), proper RBAC, and an admission webhook that validates budgets and tool allowlists.
+  </Accordion>
+  <Accordion title="Month 2 — AgentTeam CRD and agent-to-agent calls">
+    Add an `AgentTeam` CRD that composes multiple agents into a workflow. Agent-to-agent calls are routed through Kubernetes Services, giving agents service discovery, load balancing, and NetworkPolicies without custom coordination code.
+  </Accordion>
+  <Accordion title="Month 3 — Autoscaling and vcluster sandboxes">
+    KEDA-style autoscaling on agent workload, plus parallel hypothesis testing via vcluster sandboxes. An agent that needs to test a change gets an ephemeral vcluster, runs multiple approaches in parallel Pods, and the controller promotes the winning result.
+  </Accordion>
+  <Accordion title="Month 4 — Distribution">
+    OperatorHub.io listing, public website, demo video, launch posts, and a CFP for KubeCon.
+  </Accordion>
+</AccordionGroup>

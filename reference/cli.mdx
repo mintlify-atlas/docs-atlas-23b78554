@@ -1,0 +1,169 @@
+---
+title: "CLI reference: kontext, controller, and runners"
+description: "Complete reference for the kontext, kontext-controller, kontext-runner, and kontext-fake-runner entry points that make up the Kontext toolchain."
+---
+
+The `kontext` package ships four CLI entry points that together cover the full lifecycle of a Kubernetes-native AI agent: a Textual terminal UI for authoring and monitoring agents, a kopf-based operator that reconciles Agent CRDs into Pods, and two runner variants that execute inside those Pods.
+
+## `kontext` — TUI launcher
+
+```bash
+kontext [demo] [--fallback]
+```
+
+Opens the guided Textual terminal UI (`KontextApp`). When invoked with no subcommand or with the `demo` subcommand, the TUI starts and connects to the current Kubernetes context. With `--fallback`, it replays canned fixture data instead of reading from a live cluster.
+
+| Invocation | Effect |
+|---|---|
+| `kontext` | Open TUI, read from live Kubernetes |
+| `kontext demo` | Identical to bare `kontext` |
+| `kontext demo --fallback` | Open TUI in replay mode — no cluster or API key required |
+
+<Info>
+The `--fallback` flag is intended for demos and presentations. A banner is shown in the UI when replay mode is active: `REPLAY MODE: canned fixture data, not Kubernetes`.
+</Info>
+
+### TUI keyboard bindings
+
+Once the TUI is open, these bindings are active:
+
+| Key | Action |
+|---|---|
+| `1` | Switch to Create tab |
+| `2` | Switch to Monitor tab |
+| `g` | Focus the goal field |
+| `n` | Focus the name field |
+| `y` | Focus the YAML preview |
+| `w` | Focus the agents watch table |
+| `c` | Check cluster readiness |
+| `s` | Save API key as a Kubernetes Secret |
+| `l` | Launch the configured Agent |
+| `r` | Refresh the agents list |
+| `x` | Stop following pod logs |
+| `?` | Toggle help overlay |
+| `q` | Quit |
+
+### Readiness checks
+
+When the TUI starts (or when you press `c`), it runs four concurrent checks:
+
+- **kubectl** — verifies the `kubectl` binary is on `PATH` and reports its client version
+- **cluster** — checks the current kubeconfig context and calls `/readyz`
+- **crd agents.kontext.dev** — verifies the Agent CRD is installed in the cluster
+- **secret** — checks whether the named Kubernetes Secret exists
+
+---
+
+## `kontext-controller` — operator
+
+```bash
+kontext-controller
+```
+
+Starts the kopf operator that watches `Agent` custom resources and reconciles them into Pods. The operator runs across all namespaces.
+
+Internally, `main()` calls:
+
+```bash
+kopf run --standalone --all-namespaces <controller_module>
+```
+
+On startup, the controller attempts `config.load_incluster_config()` first, then falls back to `config.load_kube_config()`. This means it works both inside a Pod and from a local workstation with a kubeconfig.
+
+<Note>
+In production deployments the controller runs as a Deployment inside the cluster. See `deploy/install.yaml` for the recommended RBAC and Deployment manifest.
+</Note>
+
+---
+
+## `kontext-runner` — AI agent runner
+
+```bash
+kontext-runner
+```
+
+Runs inside an agent Pod. Reads all configuration from environment variables, calls the Anthropic Claude API with the given goal, streams reasoning to stdout, and writes the result to `/dev/termination-log`.
+
+### Environment variables
+
+<ParamField path="env.KONTEXT_AGENT_NAME" type="string" default="agent">
+  The name of the Agent resource. Used in log prefix lines.
+</ParamField>
+
+<ParamField path="env.KONTEXT_GOAL" type="string" default="Think about the requested task.">
+  The goal text passed to the language model as the user message.
+</ParamField>
+
+<ParamField path="env.KONTEXT_PROVIDER" type="string" default="anthropic">
+  The model provider. Currently only `anthropic` is supported by the real runner. Use `fake` or `replay` to route to `kontext-fake-runner` instead.
+</ParamField>
+
+<ParamField path="env.KONTEXT_MODEL" type="string" default="claude-sonnet-4-20250514">
+  The model identifier. The alias `claude-sonnet-4` is resolved to `claude-sonnet-4-20250514`. Unrecognized names are passed through as-is.
+</ParamField>
+
+<ParamField path="env.KONTEXT_TOOLS" type="string" default="">
+  Comma-separated list of tool names (e.g. `web_fetch,python`). Informational only in the current implementation — included in startup log lines.
+</ParamField>
+
+<ParamField path="env.KONTEXT_BUDGET_TOKENS" type="string" default="1024">
+  Upper bound on tokens for the model call. The effective cap is `min(KONTEXT_BUDGET_TOKENS, 1024)` — see the warning below.
+</ParamField>
+
+<ParamField path="env.KONTEXT_BUDGET_WALLCLOCK" type="string" default="300s">
+  Maximum wall-clock time for the model call. Supports `s`, `m`, and `h` suffixes (e.g. `5m`, `30s`, `1h`). Defaults to `300` seconds when unset or unparseable. Enforced via `SIGALRM` on Unix.
+</ParamField>
+
+<ParamField path="env.ANTHROPIC_API_KEY" type="string" required>
+  Anthropic API key. Injected from a Kubernetes Secret by the controller. Not set for `fake` or `replay` providers.
+</ParamField>
+
+<ParamField path="env.KONTEXT_TERMINATION_MESSAGE" type="string" default="/dev/termination-log">
+  Path where the runner writes the JSON termination payload. Kubernetes reads this file when the container exits.
+</ParamField>
+
+<Warning>
+`KONTEXT_BUDGET_TOKENS` is capped at `1024` per call: `max_tokens = min(config.max_tokens, DEFAULT_MAX_TOKENS)` where `DEFAULT_MAX_TOKENS = 1024`. Even if `spec.budget.tokens` is set to `200000`, only 1024 output tokens are requested from the API in the current implementation.
+</Warning>
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Agent completed successfully; result written to termination log |
+| `1` | Any exception (including `WallclockTimeout`); error written to termination log |
+
+---
+
+## `kontext-fake-runner` — test runner
+
+```bash
+kontext-fake-runner
+```
+
+A deterministic, dependency-free runner used for testing and demo purposes. It does not call any external API.
+
+The fake runner:
+
+1. Reads the same environment variables as `kontext-runner` (`KONTEXT_AGENT_NAME`, `KONTEXT_GOAL`, `KONTEXT_MODEL`, `KONTEXT_TOOLS`, `KONTEXT_TERMINATION_MESSAGE`)
+2. Prints eight simulated "thinking" log lines to stdout with 1-second delays between each
+3. Writes a canned plain-text result to the termination log (not JSON)
+4. Exits `0`
+
+<Tip>
+Use the fake runner to verify the full Kubernetes path — CRD, controller, Pod lifecycle, status reconciliation, and `kubectl logs` streaming — without needing an Anthropic API key. Set `spec.provider: fake` in your Agent manifest to route to it automatically.
+</Tip>
+
+The simulated log lines follow this pattern:
+
+```text
+> Agent <name> accepted goal: <goal>
+> Loading model profile: <model>
+> Available tools: <tools>
+> I need to break the request into a small research plan.
+> Calling tool: web_fetch("https://example.com/search?q=kontext")
+> Got 5 candidate sources. Filtering for signal.
+> Calling tool: python("rank_sources(candidates)")
+> Synthesizing the strongest evidence into a concise answer.
+RESULT: Fake Phase 1 result for <name>: ...
+```

@@ -1,0 +1,226 @@
+---
+title: "Core concepts: agents, controllers, and Pods"
+description: "How Kontext maps AI agents onto Kubernetes primitives: CRDs, controllers, Pods, phase lifecycle, budget enforcement, and fanout mode."
+---
+
+Kontext is built on a single idea: agents are workloads. Every `Agent` in Kontext is a real Kubernetes custom resource reconciled into a real Pod by a real controller. This page explains the six building blocks of that model — what each one is, why it exists, and how it fits with the others.
+
+<AccordionGroup>
+
+<Accordion title="Agent CRD" defaultOpen={true}>
+
+The `Agent` custom resource (`kontext.dev/v1`) is the unit of work in Kontext. You declare one whenever you want to run an AI agent. The CRD is installed into your cluster from `deploy/crds/agents.kontext.dev.yaml` and registered as `agents.kontext.dev`.
+
+**Spec fields:**
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `goal` | Yes | The natural-language task the agent should complete. |
+| `model` | Yes | The model identifier, e.g. `claude-sonnet-4`. |
+| `provider` | No | Provider name. Defaults to `anthropic`. Set to `fake` or `replay` to use the fake runner. |
+| `tools` | No | List of tool names available to the runner, e.g. `[web_fetch, python]`. |
+| `budget.tokens` | No | Maximum input + output tokens the runner may use. |
+| `budget.wallclock` | No | Maximum wall-clock time, e.g. `5m` or `300s`. |
+| `budget.dollars` | No | Maximum dollar spend allowed. |
+| `secretRef.name` | No | Name of the Kubernetes `Secret` containing `ANTHROPIC_API_KEY`. Defaults to `kontext-anthropic`. |
+| `replicas` | No | Number of parallel Pods to create (fanout mode). |
+| `goalTemplate` | No | Go template string rendered with each topic for fanout. |
+| `topics` | No | List of topic strings used with `goalTemplate` in fanout mode. |
+
+**Status fields:**
+
+| Field | Description |
+|-------|-------------|
+| `phase` | Current lifecycle phase: `Pending`, `Running`, `Succeeded`, or `Failed`. |
+| `podName` | Name of the controller-created Pod, e.g. `agent-research-tariffs`. |
+| `result` | Final answer written by the runner, propagated by the controller. |
+| `message` | Human-readable status message. |
+| `tokensUsed` | Total input + output tokens consumed. |
+| `dollarsUsed` | Estimated dollar cost. |
+
+A minimal agent looks like this:
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-tariffs
+spec:
+  goal: "Find the 5 most-cited articles on US tariffs this month and summarize the consensus."
+  model: claude-sonnet-4
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+```
+
+</Accordion>
+
+<Accordion title="Controller">
+
+The Kontext controller (`kontext-controller`) is a [kopf](https://kopf.readthedocs.io/)-based Python operator that runs inside your cluster as a `Deployment`. It is the bridge between `Agent` resources and the Pods that execute them.
+
+**What the controller does:**
+
+1. **Watches** `Agent` resources cluster-wide using kopf's `@kopf.on.create` handler.
+2. **Creates a Pod** named `agent-<sanitized-agent-name>` when a new `Agent` appears, injecting the goal, model, tools, budget, and API key secret as environment variables.
+3. **Sets owner references** on the Pod so that deleting the `Agent` cascades to Pod deletion — no manual cleanup.
+4. **Reconciles status** on a 2-second timer (`@kopf.timer`), reading pod phase and container status to update `Agent.status.phase`, `Agent.status.podName`, and `Agent.status.message`.
+5. **Propagates the result** by parsing the Pod's termination message (a JSON payload written to `/dev/termination-log`) and writing `result`, `tokensUsed`, and `dollarsUsed` into `Agent.status`.
+
+The controller decides which runner image to use based on `spec.provider`: providers `fake` and `replay` launch `kontext-fake-runner`; everything else launches `kontext-runner`. Both runners run as the `runner` container inside the `kontext:dev` image.
+
+Pod resource requests are pinned at `50m` CPU / `64Mi` memory with limits of `250m` CPU / `128Mi` memory, keeping agents lightweight on a local kind cluster.
+
+</Accordion>
+
+<Accordion title="Runner">
+
+The runner is the process that executes inside the agent Pod. Kontext ships two runners:
+
+**`kontext-runner`** (real AI)
+
+The production runner reads its configuration entirely from environment variables set by the controller (`KONTEXT_GOAL`, `KONTEXT_MODEL`, `KONTEXT_PROVIDER`, `KONTEXT_TOOLS`, `KONTEXT_BUDGET_TOKENS`, `KONTEXT_BUDGET_WALLCLOCK`). It:
+
+1. Prints progress lines to stdout so `kubectl logs -f` shows the agent reasoning in real time.
+2. Calls the Anthropic API using the model specified in `spec.model` (aliased — `claude-sonnet-4` resolves to `claude-sonnet-4-20250514`).
+3. Enforces the wall-clock budget with `SIGALRM`; if the model call takes longer than `budget.wallclock`, a `WallclockTimeout` error is raised.
+4. Writes a JSON termination message to `/dev/termination-log` in the format `{"result": "...", "tokensUsed": N, "dollarsUsed": 0.0}`.
+5. Exits 0 on success, 1 on error.
+
+**`kontext-fake-runner`** (testing / replay)
+
+The fake runner follows the same Pod contract — prints stdout, writes a termination message, exits — but without calling any external API. It simulates the streaming and result flow with canned output, so the full `kubectl get agents -w` → `kubectl logs -f` → `.status.result` path works even without an API key or network access.
+
+Both runners are entry points defined in `pyproject.toml` and installed into the `kontext:dev` Docker image.
+
+</Accordion>
+
+<Accordion title="Phase lifecycle">
+
+Every `Agent` moves through a linear set of phases managed by the controller:
+
+```
+Pending  →  Running  →  Succeeded
+                    ↘  Failed
+```
+
+| Phase | Meaning |
+|-------|---------|
+| `Pending` | The controller has created the Pod but it has not started running yet. |
+| `Running` | The Pod's `runner` container is active and streaming reasoning to stdout. |
+| `Succeeded` | The Pod exited with code 0 and the controller has written `.status.result`. |
+| `Failed` | The Pod exited non-zero or the controller encountered an error; `.status.message` contains details. |
+
+The controller determines the phase by reading `pod.status.phase` and `pod.status.containerStatuses[0].state.terminated` from the Kubernetes API. Phases are written back to the `Agent` resource via `patch.status`, which kopf applies as a strategic merge patch.
+
+Watch phase transitions in real time:
+
+```bash
+kubectl get agents -w
+```
+
+</Accordion>
+
+<Accordion title="Budget system">
+
+Each `Agent` spec can declare three independent budget limits:
+
+- **`budget.tokens`** — maximum total tokens (input + output) the runner may consume in a single Anthropic call. Enforced by capping `max_tokens` passed to the API.
+- **`budget.wallclock`** — maximum wall-clock duration for the model call, expressed as a duration string (`5m`, `300s`, `1h`). Enforced with `SIGALRM` inside the runner process.
+- **`budget.dollars`** — a declared dollar ceiling stored in the spec. Currently stored in `.status.dollarsUsed` but not yet enforced at the provider level; it signals intent and is available for future enforcement.
+
+When the wall-clock budget is exceeded, the runner raises `WallclockTimeout`, writes an error termination message, and exits 1. The controller reads the exit code and sets `Agent.status.phase` to `Failed`.
+
+Token and dollar usage from the Anthropic response are written into the termination message and surfaced in `.status.tokensUsed` and `.status.dollarsUsed` after the Pod completes.
+
+</Accordion>
+
+<Accordion title="Fanout">
+
+Fanout lets you launch multiple parallel agents in one operation. There are two ways to do it:
+
+**Option 1 — pre-built multi-document manifest:** Apply `deploy/examples/research-fanout.yaml`, which contains 10 separate `Agent` resources, each with its own goal already rendered. This is what `kubectl apply` directly uses.
+
+**Option 2 — TUI fanout:** Set `spec.replicas` to the number of agents you want and provide a `spec.topics` list. The TUI's `AgentConfig` renders one Agent manifest per replica using a `goalTemplate` and generates a multi-document YAML before applying. The `{{topic}}` and `{{index}}` placeholders (both `{{topic}}` and `{{ topic }}` forms are accepted) are replaced per-replica.
+
+The default goal template is:
+
+```
+Research and summarize the current landscape for: {{topic}}.
+```
+
+A rendered fanout example produces individual Agent resources named `<name>-0`, `<name>-1`, etc.:
+
+```yaml
+# Agent 0
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-fanout-0
+spec:
+  goal: "Research and summarize the current landscape for: US tariffs."
+  model: claude-sonnet-4
+  budget:
+    tokens: 200000
+    wallclock: 5m
+---
+# Agent 1
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-fanout-1
+spec:
+  goal: "Research and summarize the current landscape for: AI regulation."
+  model: claude-sonnet-4
+  budget:
+    tokens: 200000
+    wallclock: 5m
+```
+
+All Pods run concurrently. `kubectl get agents -w` shows each agent progressing through phases independently, and the TUI displays parallel live cards — one per agent.
+
+This is the same pattern Kubernetes uses for Jobs and ReplicaSets. No custom orchestration layer is needed because the scheduler already handles parallel Pod placement.
+
+<Note>
+The topics list must contain at least as many entries as `replicas`. The TUI validates this before applying.
+</Note>
+
+</Accordion>
+
+<Accordion title="Status propagation">
+
+Getting the final answer from inside a Pod back into an `Agent` resource uses Kubernetes's built-in termination message mechanism:
+
+1. The runner writes a JSON payload to `/dev/termination-log` before it exits:
+   ```json
+   {"result": "...", "tokensUsed": 1234, "dollarsUsed": 0.0}
+   ```
+2. Kubernetes reads this file when the container terminates and stores it in `pod.status.containerStatuses[0].state.terminated.message`.
+3. The controller's reconcile timer reads the termination message from the pod status, parses the JSON, and writes each field into `Agent.status` via `patch.status`.
+
+If the termination message is not valid JSON, the controller falls back to treating the raw string as the result. If the Pod exits non-zero, `Agent.status.phase` is set to `Failed` and the `error` field from the payload (if present) is appended to `.status.message`.
+
+This design means the result survives Pod deletion: once the controller writes it into `Agent.status`, it persists in etcd as part of the `Agent` resource, independent of the Pod's lifecycle.
+
+</Accordion>
+
+</AccordionGroup>
+
+## How the pieces fit together
+
+```
+Agent manifest (spec.goal, spec.model, spec.budget)
+       │
+       ▼  kubectl apply
+Agent CRD  ←──────────────────────── etcd
+       │
+       ▼  kopf controller
+      Pod (kontext-runner or kontext-fake-runner)
+       │  stdout → kubectl logs -f
+       │  /dev/termination-log → {"result": ..., "tokensUsed": ...}
+       ▼
+Agent.status (phase / result / tokensUsed / dollarsUsed)
+```
+
+Every layer uses a standard Kubernetes primitive. The `Agent` resource is a CRD entry in etcd. The runner is a container in a Pod. The result travels through the termination message mechanism built into the kubelet. Nothing is custom except the controller logic that stitches them together.

@@ -1,0 +1,229 @@
+---
+title: "Agent manifest examples and templates"
+description: "Ready-to-apply Agent manifests: single research agent, replay provider, fanout across topics, minimal spec, and custom goalTemplate patterns."
+---
+
+The `deploy/examples/` directory in the Kontext repository contains ready-to-apply Agent manifests covering the most common configurations. Each example below can be applied directly with `kubectl apply -f` or piped from stdin. All examples use `apiVersion: kontext.dev/v1` and `kind: Agent`.
+
+<Tip>
+  You can pipe any manifest from stdin without saving it to disk:
+
+  ```bash
+  cat <<'EOF' | kubectl apply -f -
+  apiVersion: kontext.dev/v1
+  kind: Agent
+  metadata:
+    name: my-agent
+  spec:
+    goal: "Summarize the current state of quantum computing."
+    model: claude-sonnet-4
+  EOF
+  ```
+</Tip>
+
+## Single research agent
+
+The `research-agent.yaml` manifest is the canonical single-agent example. It runs a live Anthropic call with `web_fetch` and `python` tools enabled, a 200k token budget, a 5-minute wallclock limit, and a $2.00 dollar cap.
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-tariffs
+spec:
+  goal: "Find the 5 most-cited articles on US tariffs this month and summarize the consensus."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+```
+
+```bash
+kubectl apply -f deploy/examples/research-agent.yaml
+kubectl get agents -w
+kubectl logs -f agent-research-tariffs
+kubectl get agent research-tariffs -o jsonpath='{.status.result}'
+```
+
+## Replay agent
+
+The `replay-agent.yaml` manifest uses `provider: replay` to run the fake runner without calling a provider API. This is useful for demos, CI, and testing the Kubernetes control path without spending API credits. No `secretRef` is required because the controller does not mount the API key when the provider is `fake` or `replay`.
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: replay-tariffs
+spec:
+  goal: "Replay the tariff research demo without calling a provider API."
+  provider: replay
+  model: fake-model
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 0.00
+```
+
+```bash
+kubectl apply -f deploy/examples/replay-agent.yaml
+kubectl get agent replay-tariffs -o jsonpath='{.status.phase}'
+```
+
+<Note>
+  When `provider` is `replay` or `fake`, the controller uses the `kontext-fake-runner` binary instead of `kontext-runner` and skips mounting `ANTHROPIC_API_KEY` into the Pod.
+</Note>
+
+## Fanout agent
+
+The `research-fanout.yaml` manifest contains 10 separate `Agent` resources that run in parallel, each assigned a different research topic. This is the expanded form that the TUI generates when `replicas > 1` — one Agent per replica, with the goal rendered from the template and topic list.
+
+The first three entries illustrate the naming pattern (`<name>-<index>`) and goal structure:
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-fanout-0
+spec:
+  goal: "Research and summarize the current landscape for: US tariffs."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+---
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-fanout-1
+spec:
+  goal: "Research and summarize the current landscape for: AI regulation."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+---
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: research-fanout-2
+spec:
+  goal: "Research and summarize the current landscape for: EV market."
+  provider: anthropic
+  model: claude-sonnet-4
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 2.00
+  secretRef:
+    name: kontext-anthropic
+```
+
+The full file continues through `research-fanout-9` covering: US tariffs, AI regulation, EV market, semiconductor supply chain, renewable energy storage, cybersecurity insurance, space launch market, AI data centers, battery recycling, and robotics startups.
+
+```bash
+kubectl apply -f deploy/examples/research-fanout.yaml
+kubectl get agents -w
+```
+
+<Note>
+  All 10 Pods start simultaneously. Ensure your cluster has sufficient resources and that your Anthropic account can handle concurrent requests within its rate limits.
+</Note>
+
+## Minimal agent
+
+The smallest valid Agent manifest requires only `goal` and `model`. The controller applies all defaults: `provider: anthropic`, no tools, a 300-second wallclock limit, and the `kontext-anthropic` secret for the API key.
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: my-agent
+spec:
+  goal: "Summarize the current state of quantum computing."
+  model: claude-sonnet-4
+```
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: my-agent
+spec:
+  goal: "Summarize the current state of quantum computing."
+  model: claude-sonnet-4
+EOF
+```
+
+<Warning>
+  A minimal manifest omits `secretRef`, so the controller looks for a Secret named `kontext-anthropic` in the same namespace. Create it before applying: `kubectl create secret generic kontext-anthropic --from-literal=ANTHROPIC_API_KEY=<your-key>`.
+</Warning>
+
+## Custom goalTemplate
+
+When you set `replicas > 1`, you can override `goalTemplate` to control exactly how each per-replica goal is worded. The template supports `{{topic}}` and `{{index}}` placeholders.
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: brief-writer
+spec:
+  replicas: 3
+  goalTemplate: "Write a one-paragraph brief on {{topic}} for a non-technical audience."
+  topics:
+    - "quantum computing"
+    - "large language models"
+    - "autonomous vehicles"
+  model: claude-sonnet-4
+  provider: anthropic
+  tools:
+    - web_fetch
+  budget:
+    tokens: 50000
+    wallclock: 3m
+    dollars: 0.50
+  secretRef:
+    name: kontext-anthropic
+```
+
+The TUI renders this into three separate Agent manifests before applying:
+
+| Agent name | Rendered goal |
+|------------|---------------|
+| `brief-writer-0` | Write a one-paragraph brief on quantum computing for a non-technical audience. |
+| `brief-writer-1` | Write a one-paragraph brief on large language models for a non-technical audience. |
+| `brief-writer-2` | Write a one-paragraph brief on autonomous vehicles for a non-technical audience. |
+
+You can also use `{{index}}` in the template when the numeric position matters:
+
+```yaml
+goalTemplate: "Task {{index}}: Research {{topic}} and produce a structured outline."
+```

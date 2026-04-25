@@ -1,0 +1,102 @@
+---
+title: "Install Kontext on a kind cluster"
+description: "Build the Kontext image, create a local kind cluster, install the CRD and controller, and configure the Anthropic API key Secret — all from scratch."
+---
+
+This guide walks you through every step required to get Kontext running on a fresh [kind](https://kind.sigs.k8s.io/) cluster. By the end you will have the `agents.kontext.dev` CRD registered, the Kontext controller running, and an API key Secret ready for agent Pods.
+
+## Prerequisites
+
+| Tool | Notes |
+|---|---|
+| [Docker](https://docs.docker.com/get-docker/) | Required to build the `kontext:dev` image |
+| [kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) | Creates the local Kubernetes cluster |
+| [kubectl](https://kubernetes.io/docs/tasks/tools/) | Used to apply manifests and inspect resources |
+| Python 3.11+ | Required only if you want to run the TUI locally |
+| Anthropic API key | Set as `ANTHROPIC_API_KEY` in your shell |
+
+## Manual setup
+
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/MFS-code/Kontext.git
+    cd Kontext
+    ```
+  </Step>
+
+  <Step title="Build the Docker image">
+    The single image is used for both the controller and agent Pods.
+
+    ```bash
+    docker build -t kontext:dev .
+    ```
+
+    The Dockerfile is based on `python:3.13-slim`. It installs the local package and exposes the `kontext-runner`, `kontext-fake-runner`, and `kontext-controller` entry points.
+  </Step>
+
+  <Step title="Create the kind cluster">
+    ```bash
+    kind create cluster --name kontext
+    ```
+
+    If the cluster already exists, skip this step — kind will refuse to overwrite it.
+  </Step>
+
+  <Step title="Load the image into kind">
+    kind clusters do not pull from the local Docker daemon automatically. Load the image so that `imagePullPolicy: IfNotPresent` resolves correctly.
+
+    ```bash
+    kind load docker-image kontext:dev --name kontext
+    ```
+  </Step>
+
+  <Step title="Install the CRD">
+    Register the `Agent` custom resource definition with the cluster.
+
+    ```bash
+    kubectl apply -f deploy/crds/agents.kontext.dev.yaml
+    ```
+
+    This creates the `agents.kontext.dev` CRD with `Phase`, `Pod`, and `Age` printer columns so that `kubectl get agents` is immediately useful.
+  </Step>
+
+  <Step title="Install the controller">
+    Apply the bundled manifest, which creates a `ServiceAccount`, `ClusterRole`, `ClusterRoleBinding`, and the controller `Deployment`.
+
+    ```bash
+    kubectl apply -f deploy/install.yaml
+    ```
+
+    The controller Deployment runs `kontext-controller` inside the same `kontext:dev` image and is granted RBAC permissions to manage `agents`, `agents/status`, `pods`, and `events`.
+  </Step>
+
+  <Step title="Create the API key Secret">
+    Agent Pods mount the Anthropic API key from a Secret named `kontext-anthropic` by default. Create it before launching your first agent.
+
+    ```bash
+    kubectl create secret generic kontext-anthropic \
+      --from-literal=ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY
+    ```
+  </Step>
+</Steps>
+
+## Automated setup with install-kind.sh
+
+If you prefer a single command, the `scripts/install-kind.sh` script performs all of the steps above automatically: it builds `kontext:dev`, creates the `kontext` kind cluster if it does not already exist, loads the image into kind, applies the CRD and controller manifest, and creates `Secret/kontext-anthropic` when `ANTHROPIC_API_KEY` is set in the environment.
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+./scripts/install-kind.sh
+```
+
+## Verify cluster readiness
+
+Once the controller is running, open the Kontext TUI to confirm every prerequisite is green:
+
+```bash
+pip install -e .
+kontext demo
+```
+
+Press `c` to run the readiness check. The status strip at the top of the screen shows `kubectl OK | cluster <name> OK | crd agents.kontext.dev OK | secret OK` when everything is in place.

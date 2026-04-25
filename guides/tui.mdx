@@ -1,0 +1,110 @@
+---
+title: "Use the Kontext TUI to launch agents"
+description: "Install the Kontext TUI, navigate the Create Agent and Monitor tabs, configure budgets and fanout, and launch agents directly from your terminal."
+---
+
+The Kontext terminal UI (`kontext demo`) is a Textual-based application that generates valid `kontext.dev/v1` Agent YAML, applies it through `kubectl apply -f -`, and watches Agent status and Pod logs in real time. It is a convenience layer on top of the Kubernetes API — every resource it creates is fully accessible with plain `kubectl`.
+
+## Installation
+
+Install the local Python package and its dependencies:
+
+```bash
+pip install -e .
+```
+
+Then open the TUI:
+
+```bash
+kontext demo
+```
+
+For offline demos where no cluster or Anthropic API key is available, start in fallback mode:
+
+```bash
+kontext demo --fallback
+```
+
+## The Create Agent tab
+
+Press `1` to switch to the **Create Agent** tab. The left panel contains all configuration fields; the right panel shows a live YAML preview that updates as you type.
+
+### Provider and model line
+
+The top of the panel displays a read-only status line:
+
+```
+> provider=anthropic  model=claude-sonnet-4  secret=kontext-anthropic
+```
+
+This reflects the current values of the `provider`, `model`, and `secretRef.name` fields.
+
+### Agent fields
+
+| Field | Key | Default | Description |
+|---|---|---|---|
+| name | `n` | `research-tariffs` | DNS label used as `metadata.name` |
+| goal | `g` | Research US tariffs | Free-text task sent to the model |
+| replicas | — | `1` | Number of parallel agents to launch |
+| goal template | — | `Research and summarize the current landscape for: {{topic}}.` | Template rendered per replica with `{{topic}}` and `{{index}}` |
+| fanout topics | — | 10 built-in topics | One topic per line (or comma-separated) |
+| wallclock limit | — | `5m` | Hard time limit; accepts `5m`, `30s`, `1h` |
+| token budget | — | `200000` | `budget.tokens` passed to the Anthropic API |
+| dollar budget | — | `2.0` | `budget.dollars` tracked in `.status.dollarsUsed` |
+| secret | — | `kontext-anthropic` | Name of the Secret holding `ANTHROPIC_API_KEY` |
+| api key | — | — | Typed here and stored via `[s] save Secret` |
+
+### Actions
+
+Three action shortcuts appear at the bottom of the left panel:
+
+- **`c` — Check cluster**: runs readiness checks for kubectl, the cluster, the `agents.kontext.dev` CRD, and the API key Secret. Results appear in the status strip at the top of the screen.
+- **`s` — Save Secret**: creates or updates a Kubernetes Secret from the api key field using `kubectl apply -f -`.
+- **`l` — Launch Agent**: validates the configuration, applies the generated multi-document YAML to the cluster, and switches to the Monitor tab.
+
+## The Monitor tab
+
+Press `2` to switch to the **Monitor** tab. It has three panels.
+
+### Agents table
+
+The top-left panel lists all `Agent` resources in the cluster, refreshed every two seconds:
+
+| Column | Source |
+|---|---|
+| Name | `metadata.name` |
+| Phase | `.status.phase` — color-coded: dim=Pending, blue=Running, green=Succeeded, red=Failed |
+| Pod | `.status.podName` |
+| Tokens | `tokensUsed / budget.tokens` |
+
+Click or navigate to a row to select an agent and load its logs and result.
+
+### Logs panel
+
+The top-right panel streams `kubectl logs -f <pod-name>` for the selected agent, starting from the last 80 lines. Logs update in real time while the Pod is running.
+
+### Result panel
+
+The bottom panel shows `.status.result` for the selected agent once the Pod has completed. While the agent is still running it displays `Waiting for .status.result...`. Token usage is appended below the result text.
+
+## Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| `1` | Switch to Create Agent tab |
+| `2` | Switch to Monitor tab |
+| `g` | Focus the goal textarea |
+| `n` | Focus the name field |
+| `y` | Focus the YAML preview |
+| `w` | Focus the agents table |
+| `c` | Run cluster readiness check |
+| `s` | Save API key as a Kubernetes Secret |
+| `l` | Launch the configured Agent(s) |
+| `r` | Refresh the agents table immediately |
+| `x` | Stop following pod logs |
+| `?` | Toggle help overlay |
+| `q` | Quit |
+
+<Tip>
+Use `kontext demo --fallback` for live presentations where the cluster or Anthropic API key may not be available. Fallback mode displays canned fixture data — simulated agents (`research-tariffs`, `ai-regulation`, `ev-market`) with streamed log lines — without touching the Kubernetes API.
+</Tip>

@@ -1,0 +1,105 @@
+---
+title: "Demo without a cluster using replay mode"
+description: "Run Kontext's fake runner on a real cluster or use the TUI's built-in fallback to demonstrate agent behavior without an Anthropic API key or network access."
+---
+
+Replay mode lets you demonstrate Kontext's full Kubernetes workflow — CRD, controller, Pod lifecycle, logs, and `.status.result` — without calling the Anthropic API. Two separate mechanisms are available depending on whether you have a cluster handy.
+
+<Info>
+Replay mode creates real Kubernetes resources. The controller reconciles a real `Agent` into a real Pod with real logs and a real `.status.result`. The only difference from a live run is that the Pod executes the fake runner (`kontext-fake-runner`) instead of calling Anthropic.
+</Info>
+
+## Option 1: Kubernetes replay agent
+
+Use this approach when you have a running cluster but no API key or no network access to Anthropic.
+
+Apply the replay manifest:
+
+```bash
+kubectl apply -f deploy/examples/replay-agent.yaml
+```
+
+The manifest uses `provider: replay`, which tells the controller to run `kontext-fake-runner` inside the Pod instead of `kontext-runner`:
+
+```yaml
+apiVersion: kontext.dev/v1
+kind: Agent
+metadata:
+  name: replay-tariffs
+spec:
+  goal: "Replay the tariff research demo without calling a provider API."
+  provider: replay
+  model: fake-model
+  tools:
+    - web_fetch
+    - python
+  budget:
+    tokens: 200000
+    wallclock: 5m
+    dollars: 0.00
+```
+
+Notice there is no `secretRef` — the fake runner does not read `ANTHROPIC_API_KEY`.
+
+Watch the agent move through its phases:
+
+```bash
+kubectl get agents -w
+```
+
+Stream the simulated thoughts from the Pod:
+
+```bash
+kubectl logs -f agent-replay-tariffs
+```
+
+The fake runner prints a scripted sequence of lines and then writes a canned result to the termination message:
+
+```
+> Agent replay-tariffs accepted goal: Replay the tariff research demo...
+> Loading model profile: fake-model
+> Available tools: web_fetch, python
+> I need to break the request into a small research plan.
+> Calling tool: web_fetch("https://example.com/search?q=kontext")
+> Got 5 candidate sources. Filtering for signal.
+> Calling tool: python("rank_sources(candidates)")
+> Synthesizing the strongest evidence into a concise answer.
+RESULT: Fake Phase 1 result for replay-tariffs: Kubernetes created a real Pod...
+```
+
+Inspect the full status after completion:
+
+```bash
+kubectl get agent replay-tariffs -o yaml
+```
+
+## Option 2: TUI fallback mode
+
+Use this approach when you have no cluster at all — for example during a flight or in a venue with an unreliable network.
+
+```bash
+kontext demo --fallback
+```
+
+The TUI displays a `REPLAY MODE: canned fixture data, not Kubernetes` banner at the top of the screen. Instead of calling `kubectl`, it loads fixture data from `demo/fixtures/` and simulates three agents:
+
+| Agent | Phase | Notes |
+|---|---|---|
+| `research-tariffs` | Running | Streams lines from `demo/fixtures/research-logs.txt` at 0.12 s per line |
+| `ai-regulation` | Running | Shown in the agents table |
+| `ev-market` | Pending | No Pod yet |
+
+The result panel shows the content of `demo/fixtures/result.txt` for `research-tariffs`.
+
+Pressing `l` in fallback mode does not apply any YAML to the cluster — it switches directly to the Monitor tab and plays the canned fixture sequence.
+
+## Choosing between the two approaches
+
+<CardGroup cols={2}>
+  <Card title="Kubernetes replay agent" icon="server">
+    Best for demos where you have a cluster. Proves the real Kubernetes path — `kubectl apply`, controller reconciliation, Pod logs, and `.status.result` — without spending API budget.
+  </Card>
+  <Card title="TUI fallback mode" icon="laptop">
+    Best for fully offline demos. No cluster, no API key, no network required. Useful as a last-resort safety net for presentations.
+  </Card>
+</CardGroup>
